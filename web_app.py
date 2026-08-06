@@ -21,6 +21,7 @@ import threading
 import queue
 import copy
 
+import gevent
 from gevent.pywsgi import WSGIServer
 
 # GitHub 仓库信息
@@ -426,7 +427,21 @@ def get_running_tasks():
     return jsonify({'success': True, 'tasks': running_tasks})
 
 
-def _feature_task_fields(data):
+def _merge_optional_field(existing_value, incoming_value):
+    """保留原有值：当提交的可选字段为空时不覆盖原数据。
+
+    前端编辑表单回填失败或用户未填写时，提交的可选字段
+    可能是空字符串，直接写入会把数据库中的原有值覆盖掉。
+    这里规定：只有提交值非空时才更新；提交值为空且原有值非空时，
+    保留原有值，防止回填失败导致数据丢失。
+    """
+    value = str(incoming_value).strip() if incoming_value is not None else ''
+    if value == '' and existing_value:
+        return existing_value
+    return value
+
+
+def _feature_task_fields(data, existing=None):
     """Normalize v2 task fields received from the UI."""
     selection_mode = data.get('selection_mode', 'all')
     selected_items = data.get('selected_items', [])
@@ -444,14 +459,14 @@ def _feature_task_fields(data):
             rule.setdefault('timezone', 'Asia/Shanghai')
 
     return {
-        'save_name': str(data.get('save_name', '')).strip(),
+        'save_name': _merge_optional_field((existing or {}).get('save_name'), data.get('save_name')),
         'save_mode': data.get('save_mode', 'preserve'),
         'selection_mode': selection_mode,
         'selected_items': selected_items,
         'schedule_mode': schedule_mode,
         'schedule_rules': schedule_rules,
         'schedule_kind': data.get('schedule_kind', 'rules'),
-        'raw_cron': str(data.get('raw_cron', '')).strip(),
+        'raw_cron': _merge_optional_field((existing or {}).get('raw_cron'), data.get('raw_cron')),
         'timeout_seconds': int(data.get('timeout_seconds', 1800)),
     }
 
@@ -555,22 +570,24 @@ def update_task():
         new_url = new_url.strip()
         new_pwd = new_pwd.strip()
     
-    # 创建更新数据对象，保持原有状态
+    # 创建更新数据对象，保持原有状态。
+    # 可选字段（名称/提取码/分类/过滤/重命名等）提交为空时保留原值，
+    # 防止编辑表单未回填导致原有数据被空值覆盖而丢失。
     update_data = {
         'url': new_url,
         'save_dir': data.get('save_dir', '').strip(),
-        'pwd': new_pwd,  # 使用处理后的新密码
-        'name': data.get('name', '').strip(),
-        'cron': data.get('cron', '').strip(),
-        'category': data.get('category', '').strip(),
-        'regex_pattern': data.get('regex_pattern', '').strip(),
-        'regex_replace': data.get('regex_replace', '').strip(),
+        'pwd': _merge_optional_field(task.get('pwd'), new_pwd),
+        'name': _merge_optional_field(task.get('name'), data.get('name')),
+        'cron': _merge_optional_field(task.get('cron'), data.get('cron')),
+        'category': _merge_optional_field(task.get('category'), data.get('category')),
+        'regex_pattern': _merge_optional_field(task.get('regex_pattern'), data.get('regex_pattern')),
+        'regex_replace': _merge_optional_field(task.get('regex_replace'), data.get('regex_replace')),
         'order': task_order,  # 保持原有的order
         'status': task.get('status', 'normal'),  # 保持原有的状态
         'message': task.get('message', ''),  # 保持原有的消息
         'last_update': int(time.time())  # 添加更新时间戳
     }
-    update_data.update(_feature_task_fields(data))
+    update_data.update(_feature_task_fields(data, existing=task))
     
     # 验证必填字段
     if not update_data['url']:
@@ -2284,10 +2301,27 @@ def stream_task(task_ref):
             })
             yield _format_sse('snapshot', _build_task_stream_snapshot(task))
 
+            last_heartbeat = time.time()
             while True:
+                event = None
                 try:
-                    event_name, payload = event_queue.get(timeout=15)
+                    event = event_queue.get_nowait()
                 except queue.Empty:
+                    pass
+
+                if event is not None:
+                    event_name, payload = event
+                    yield _format_sse(event_name, payload)
+                    if event_name == 'completed':
+                        break
+                    continue
+
+                # 没有待推送事件时让出控制权给 gevent 主循环，
+                # 避免标准库阻塞调用卡住单线程 WSGI 服务器，
+                # 导致其他轮询/SSE 请求被延迟。
+                now = time.time()
+                if now - last_heartbeat >= 15:
+                    last_heartbeat = now
                     latest_task = storage.resolve_task(task_uid, order=task_order, url=task_url)
                     if latest_task is None:
                         yield _format_sse('completed', {
@@ -2302,11 +2336,7 @@ def stream_task(task_ref):
                     yield _format_sse('heartbeat', {
                         'timestamp': datetime.now().strftime('%H:%M:%S')
                     })
-                    continue
-
-                yield _format_sse(event_name, payload)
-                if event_name == 'completed':
-                    break
+                gevent.sleep(0.5)
         finally:
             _unregister_task_stream(task_uid, event_queue)
 

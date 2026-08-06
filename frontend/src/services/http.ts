@@ -108,8 +108,8 @@ export class HttpClient {
     }
   }
 
-  async get<T = any>(endpoint: string, params?: Record<string, any>): Promise<ApiResponse<T>> {
-    return this.request<T>(endpoint, { method: 'GET', params })
+  async get<T = any>(endpoint: string, params?: Record<string, any>, timeout?: number): Promise<ApiResponse<T>> {
+    return this.request<T>(endpoint, { method: 'GET', params, timeout })
   }
 
   async post<T = any>(endpoint: string, data?: Record<string, any>): Promise<ApiResponse<T>> {

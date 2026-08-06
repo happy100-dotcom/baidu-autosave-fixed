@@ -126,12 +126,12 @@ export class ApiService {
     return httpClient.get('/api/tasks/status')
   }
 
-  async getTaskStatus(taskUid: string): Promise<ApiResponse<Task>> {
-    return httpClient.get(`/api/tasks/uid/${taskUid}/status`)
+  async getTaskStatus(taskUid: string, timeout = 10000): Promise<ApiResponse<Task>> {
+    return httpClient.get(`/api/tasks/uid/${taskUid}/status`, undefined, timeout)
   }
 
-  async getTaskLog(taskUid: string): Promise<ApiResponse<any>> {
-    return httpClient.get(`/api/task/log/uid/${taskUid}`)
+  async getTaskLog(taskUid: string, timeout = 10000): Promise<ApiResponse<any>> {
+    return httpClient.get(`/api/task/log/uid/${taskUid}`, undefined, timeout)
   }
 
   // 认证相关API

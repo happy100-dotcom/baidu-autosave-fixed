@@ -69,6 +69,16 @@
         </div>
       </div>
 
+      <!-- 轮询异常提示：区分“查询失败/超时”和“任务真的结束”，查询失败不关闭弹窗 -->
+      <el-alert
+        v-if="pollingWarning"
+        :title="pollingWarning"
+        type="warning"
+        show-icon
+        :closable="false"
+        class="polling-warning"
+      />
+
       <!-- 转存文件列表 -->
       <div v-if="transferredFiles && transferredFiles.length > 0" class="files-section">
         <h3 class="section-title">转存文件 ({{ transferredFiles.length }})</h3>
@@ -176,6 +186,8 @@ const logsContainer = ref<HTMLElement>()
 
 const cancelling = ref(false)
 const cancelRequested = ref(false)
+const pollingWarning = ref('')
+let pollErrorCount = 0
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let timeTimer: ReturnType<typeof setInterval> | null = null
 let streamFallbackTimer: ReturnType<typeof setTimeout> | null = null
@@ -191,6 +203,16 @@ let streamConnected = false
 let streamErrorCount = 0
 
 const POLL_INTERVAL_MS = 800
+const POLL_MAX_ERRORS = 3
+const POLL_WARNING_MESSAGE = '查询失败，任务可能仍在后台运行，请检查网络后刷新页面确认结果'
+
+const recordPollingFailure = () => {
+  pollErrorCount += 1
+  if (pollErrorCount >= POLL_MAX_ERRORS) {
+    pollingWarning.value = POLL_WARNING_MESSAGE
+  }
+}
+
 const TERMINAL_SETTLE_MS = 1500
 const TERMINAL_MESSAGES = ['转存成功', '没有新文件需要转存']
 const STREAM_CONNECT_TIMEOUT_MS = 4000
@@ -382,6 +404,7 @@ const refreshLogs = async ({ showLoading = false }: { showLoading?: boolean } = 
     }
   } catch (error) {
     console.error('获取日志失败:', error)
+    recordPollingFailure()
   } finally {
     if (showLoading && currentReqId === logsRequestId) {
       logsLoading.value = false
@@ -406,10 +429,14 @@ const checkTaskStatus = async () => {
     if (response.success) {
       const taskData = response.status || response.data
       applyTaskState(taskData)
+      pollErrorCount = 0
+      pollingWarning.value = ''
       return taskData
     }
+    recordPollingFailure()
   } catch (error) {
     console.error('检查任务状态失败:', error)
+    recordPollingFailure()
   }
 
   return null
@@ -442,6 +469,8 @@ const finalizeTask = async (taskData: Task | null, options: { refreshLatestLogs?
   }
 
   completionHandled = true
+  pollingWarning.value = ''
+  pollErrorCount = 0
 
   if (options.refreshLatestLogs) {
     await refreshLogs()
@@ -575,6 +604,8 @@ const startMonitoring = () => {
   currentStatus.value = 'running'
   currentMessage.value = '任务正在执行中...'
   cancelRequested.value = false
+  pollingWarning.value = ''
+  pollErrorCount = 0
 
   startTimestamp = new Date()
   startTime.value = startTimestamp.toLocaleString()
@@ -679,6 +710,10 @@ onUnmounted(() => {
 
 .status-section {
   margin-bottom: 24px;
+}
+
+.polling-warning {
+  margin: 12px 0;
 }
 
 .status-progress {

@@ -58,6 +58,14 @@ def _install_default_http_timeout(connect_timeout=10, read_timeout=30):
 
 _install_default_http_timeout()
 
+class TaskCancelledError(Exception):
+    """Raised when a running task is cooperatively cancelled by the user.
+
+    Unlike TimeoutError, this exception is never retried and is never
+    misreported as a timeout by callers that catch ``TimeoutError``.
+    """
+
+
 def _format_transfer_error(error_str):
     """格式化转存错误信息，将百度API返回的模糊错误信息转换为更清晰的提示"""
     if "error_code: 4" in error_str or "存储好像出问题了" in error_str:
@@ -83,6 +91,8 @@ def api_retry(max_retries=1, delay_range=(2, 3), exclude_errors=None):
             for attempt in range(max_retries + 1):  # +1 因为包含原始请求
                 try:
                     return func(*args, **kwargs)
+                except TaskCancelledError:
+                    raise
                 except Exception as e:
                     last_exception = e
                     error_str = str(e)
@@ -1257,14 +1267,14 @@ class BaiduStorage:
     @staticmethod
     def _raise_if_cancelled(cancel_event):
         if cancel_event and cancel_event.is_set():
-            raise TimeoutError('任务执行超时')
+            raise TaskCancelledError('任务已取消')
 
     @staticmethod
     def _wait_or_timeout(cancel_event, seconds):
         if seconds <= 0:
             return
         if cancel_event and cancel_event.wait(seconds):
-            raise TimeoutError('任务执行超时')
+            raise TaskCancelledError('任务已取消')
 
     @staticmethod
     def _share_relative_path(path):
@@ -1882,6 +1892,8 @@ class BaiduStorage:
                         'error': '转存失败，没有文件成功转存'
                     }
                 
+            except TaskCancelledError:
+                return {'success': False, 'cancelled': True, 'error': '任务已取消'}
             except Exception as e:
                 error_msg = str(e)
                 if timeout_event.is_set():
@@ -1895,6 +1907,8 @@ class BaiduStorage:
                 else:
                     return {'success': False, 'error': parsed_error}
             
+        except TaskCancelledError:
+            return {'success': False, 'cancelled': True, 'error': '任务已取消'}
         except Exception as e:
             logger.error(f"转存分享文件失败: {str(e)}")
             if timeout_event.is_set():
