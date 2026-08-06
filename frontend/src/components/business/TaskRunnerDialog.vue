@@ -124,8 +124,9 @@
           type="warning"
           @click="handleCancel"
           :loading="cancelling"
+          :disabled="cancelRequested"
         >
-          取消执行
+          {{ cancelRequested ? '正在取消' : '取消执行' }}
         </el-button>
         <el-button @click="handleClose">
           {{ isRunning ? '最小化' : '关闭' }}
@@ -153,7 +154,6 @@ interface Props {
 interface Emits {
   (e: 'update:modelValue', value: boolean): void
   (e: 'task-completed', task: Task): void
-  (e: 'task-cancelled'): void
 }
 
 const props = defineProps<Props>()
@@ -175,6 +175,7 @@ const logsLoading = ref(false)
 const logsContainer = ref<HTMLElement>()
 
 const cancelling = ref(false)
+const cancelRequested = ref(false)
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let timeTimer: ReturnType<typeof setInterval> | null = null
 let streamFallbackTimer: ReturnType<typeof setTimeout> | null = null
@@ -451,7 +452,9 @@ const finalizeTask = async (taskData: Task | null, options: { refreshLatestLogs?
 
   if (taskData.status === 'success' || taskData.status === 'skipped') {
     ElMessage.success('任务执行完成')
-  } else if (['failed', 'timed_out', 'cancelled'].includes(taskData.status)) {
+  } else if (taskData.status === 'cancelled') {
+    ElMessage.info('任务已取消')
+  } else if (['failed', 'timed_out'].includes(taskData.status)) {
     ElMessage.error('任务执行失败')
   } else {
     ElMessage.success('任务执行完成')
@@ -571,6 +574,7 @@ const startMonitoring = () => {
   elapsedTime.value = '00:00'
   currentStatus.value = 'running'
   currentMessage.value = '任务正在执行中...'
+  cancelRequested.value = false
 
   startTimestamp = new Date()
   startTime.value = startTimestamp.toLocaleString()
@@ -582,12 +586,18 @@ const startMonitoring = () => {
 }
 
 const handleCancel = async () => {
+  if (!props.task?.task_uid || cancelRequested.value) return
   cancelling.value = true
   try {
-    ElMessage.warning('任务取消功能暂未实现')
-    emit('task-cancelled')
-  } catch {
-    ElMessage.error('取消任务失败')
+    const response = await apiService.cancelTask(props.task.task_uid)
+    if (!response.success) {
+      throw new Error(response.message || '取消任务失败')
+    }
+    cancelRequested.value = true
+    currentMessage.value = response.message || '取消请求已发送'
+    ElMessage.info(currentMessage.value)
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '取消任务失败')
   } finally {
     cancelling.value = false
   }

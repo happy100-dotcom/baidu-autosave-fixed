@@ -19,6 +19,7 @@ import time
 import socket
 import threading
 import queue
+import copy
 
 from gevent.pywsgi import WSGIServer
 
@@ -840,6 +841,10 @@ def execute_task():
 
     task_name = task.get('name') or f'任务{task_order}'
 
+    cancel_event = storage.begin_task_run(task_uid)
+    if cancel_event is None:
+        return jsonify({'success': False, 'message': '该任务已经在运行中'}), 409
+
     _ensure_task_runtime_state()
     _remember_task_stream(task_uid, task_order)
 
@@ -870,7 +875,9 @@ def execute_task():
                 return
 
             # 使用最新任务数据
-            current_task = latest_task
+            current_task = copy.deepcopy(latest_task)
+            task_config = copy.deepcopy(current_task)
+            task_config['_cancel_event'] = cancel_event
 
             _append_task_log(
                 task_order,
@@ -903,10 +910,18 @@ def execute_task():
                 None,
                 current_task.get('save_dir'),
                 progress_callback,
-                current_task  # 传入完整的任务配置
+                task_config
             )
 
-            if result.get('timed_out'):
+            if result.get('cancelled'):
+                message = result.get('error', '任务已取消')
+                storage.update_task_status(
+                    task_uid, 'cancelled', message, run_id=run_id
+                )
+                _publish_task_status(task_order, task_uid)
+                _append_task_log(task_order, message, level='WARNING', task_uid=task_uid)
+                _publish_task_completed(task_order, task_uid)
+            elif result.get('timed_out'):
                 error_msg = result.get('error', '任务执行超时')
                 storage.update_task_status(
                     task_uid, 'timed_out', error_msg, run_id=run_id
@@ -960,25 +975,23 @@ def execute_task():
             # 使用存储模块的错误解析功能
             parsed_error = storage._parse_share_error(error_msg) if storage else error_msg
             
-            is_share_forbidden = "error_code: 115" in error_msg
-            
-            if is_share_forbidden:
-                try:
-                    storage.remove_task_by_uid(task_uid)
-                except Exception as del_err:
-                    pass  # 删除失效任务失败，继续执行
-            
             storage.update_task_status(
                 task_uid, 'failed', parsed_error, run_id=run_id
             )
             _publish_task_status(task_order, task_uid)
             _append_task_log(task_order, f'任务执行异常: {parsed_error}', level='ERROR', task_uid=task_uid)
             _publish_task_completed(task_order, task_uid)
+        finally:
+            storage.finish_task_run(task_uid, cancel_event)
 
     # 启动异步任务并立即返回
-    thread = threading.Thread(target=execute_task_async)
-    thread.daemon = True  # 设置为守护线程
-    thread.start()
+    try:
+        thread = threading.Thread(target=execute_task_async)
+        thread.daemon = True  # 设置为守护线程
+        thread.start()
+    except Exception:
+        storage.finish_task_run(task_uid, cancel_event)
+        raise
     
     # 立即返回响应，表示任务已开始执行
     return jsonify({
@@ -988,6 +1001,42 @@ def execute_task():
         'task_order': task_order,
         'stream_url': f'/api/task/stream/{task_uid}' if task_uid else None
     })
+
+
+@app.route('/api/task/cancel', methods=['POST'])
+@login_required
+@handle_api_error
+def cancel_task():
+    """Request cooperative cancellation of one active task."""
+    data = request.get_json() or {}
+    task_uid = str(data.get('task_uid', '')).strip()
+    if not task_uid:
+        return jsonify({'success': False, 'message': '缺少任务标识'}), 422
+    if not storage:
+        return jsonify({'success': False, 'message': '存储未初始化'}), 503
+
+    task = storage.resolve_task(task_uid)
+    if not task:
+        return jsonify({'success': False, 'message': '任务不存在'}), 404
+
+    task_order = task.get('order')
+    if storage.cancel_task_run(task_uid):
+        message = '取消请求已发送，将在当前百度接口请求结束后停止后续批次'
+        storage.update_task_status(task_uid, 'running', message)
+        _append_task_log(task_order, message, level='WARNING', task_uid=task_uid)
+        _publish_task_status(task_order, task_uid)
+        return jsonify({'success': True, 'message': message})
+
+    # A service restart can leave an old persistent running marker without a
+    # live worker.  Let the user clear that stale state safely.
+    if task.get('status') == 'running':
+        message = '运行进程已不存在，任务状态已重置为取消'
+        storage.update_task_status(task_uid, 'cancelled', message)
+        _append_task_log(task_order, message, level='WARNING', task_uid=task_uid)
+        _publish_task_completed(task_order, task_uid)
+        return jsonify({'success': True, 'message': message})
+
+    return jsonify({'success': False, 'message': '任务当前未运行'}), 409
 
 @app.route('/api/users', methods=['GET'])
 @login_required
@@ -1475,17 +1524,33 @@ def execute_all_tasks():
         if not task_order:
             continue
 
+        task_uid = task.get('task_uid')
+        cancel_event = storage.begin_task_run(task_uid)
+        if cancel_event is None:
+            busy_task = dict(task)
+            busy_task['error'] = '任务已经在运行中'
+            results['failed'].append(busy_task)
+            continue
+
         try:
+            task_config = copy.deepcopy(task)
+            task_config['_cancel_event'] = cancel_event
             result = storage.transfer_share(
                 task['url'],
                 task.get('pwd'),
                 None,
                 task.get('save_dir'),
                 None,  # progress_callback
-                task   # task_config
+                task_config
             )
             
-            if result.get('success'):
+            if result.get('cancelled'):
+                results['failed'].append(task)
+                storage.update_task_status_by_order(task_order, 'cancelled', '任务已取消')
+            elif result.get('timed_out'):
+                results['failed'].append(task)
+                storage.update_task_status_by_order(task_order, 'timed_out', '任务执行超时')
+            elif result.get('success'):
                 if result.get('skipped'):
                     results['skipped'].append(task)
                     storage.update_task_status_by_order(task_order, 'skipped', '没有新文件需要转存')
@@ -1512,12 +1577,10 @@ def execute_all_tasks():
             error_msg = str(e)
             if "error_code: 115" in error_msg:
                 error_msg = "该分享链接已失效（文件禁止分享）"
-                try:
-                    storage.remove_task_by_order(task_order)
-                except Exception as del_err:
-                    logger.error(f"删除失效任务失败: {str(del_err)}")
             results['failed'].append(task)
             storage.update_task_status_by_order(task_order, 'failed', error_msg)
+        finally:
+            storage.finish_task_run(task_uid, cancel_event)
     
     # 发送通知
     if results['success'] or results['failed']:

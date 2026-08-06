@@ -16,6 +16,7 @@ from threading import Lock, Timer
 import pytz
 import datetime
 import re
+import copy
 
 class TaskScheduler:
     instance = None
@@ -477,6 +478,8 @@ class TaskScheduler:
             logger.warning(f"任务已在执行中，跳过此次执行: {task.get('name', task.get('url', '未知任务'))}")
             return False
             
+        cancel_event = None
+        task_uid = None
         try:
             # 获取最新的任务信息，优先使用稳定标识避免 order 变化后串任务
             tasks = self.storage.config['baidu']['tasks']
@@ -491,6 +494,15 @@ class TaskScheduler:
                 lookup = f"task_uid={task_uid}" if task_uid else f"order={task_order}"
                 logger.error(f"未找到任务: {lookup}")
                 return False
+
+            cancel_event = self.storage.begin_task_run(task_uid)
+            if cancel_event is None:
+                logger.warning(f"任务已在其他执行器中运行，跳过: {task_uid}")
+                return False
+
+            current_task = copy.deepcopy(current_task)
+            task_config = copy.deepcopy(current_task)
+            task_config['_cancel_event'] = cancel_event
 
             task_order = current_task.get('order')
             if not task_order:
@@ -548,12 +560,18 @@ class TaskScheduler:
                 None,
                 current_task['save_dir'],
                 progress_callback,
-                current_task  # 传入完整的任务配置
+                task_config
             )
             
             # 更新任务状态和结果
             try:
-                if result.get('timed_out'):
+                if result.get('cancelled'):
+                    self.storage.update_task_status(
+                        task_uid, 'cancelled', result.get('error', '任务已取消'),
+                        run_id=run_id,
+                    )
+                    results['failed'].append(current_task)
+                elif result.get('timed_out'):
                     self.storage.update_task_status(
                         task_uid, 'timed_out', result.get('error', '任务执行超时'),
                         run_id=run_id,
@@ -618,6 +636,8 @@ class TaskScheduler:
                 pass
             return False
         finally:
+            if cancel_event is not None and task_uid:
+                self.storage.finish_task_run(task_uid, cancel_event)
             # 释放锁
             self._execution_lock.release()
 

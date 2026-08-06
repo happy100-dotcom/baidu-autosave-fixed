@@ -29,6 +29,10 @@ export class ApiService {
     return httpClient.post('/api/task/execute', { task_uid: taskUid })
   }
 
+  async cancelTask(taskUid: string): Promise<ApiResponse<any>> {
+    return httpClient.post('/api/task/cancel', { task_uid: taskUid })
+  }
+
   async executeBatchTasks(taskUids: string[]): Promise<ApiResponse<any>> {
     return httpClient.post('/api/tasks/execute-all', { task_uids: taskUids })
   }

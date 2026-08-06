@@ -16,6 +16,7 @@ import random
 import uuid
 import copy
 from functools import wraps
+import requests
 
 from config_manager import ConfigManager
 from task_schema import (
@@ -24,11 +25,38 @@ from task_schema import (
     validate_task,
 )
 from run_store import RunStore
+from task_runtime import ActiveTaskRegistry
 from path_utils import (
     is_share_path_selected,
     safe_join_save_dir,
     normalize_share_relative_path,
+    single_selected_directory_root,
 )
+
+
+def _install_default_http_timeout(connect_timeout=10, read_timeout=30):
+    """Give third-party requests sessions a bounded default timeout.
+
+    baidupcs-py 0.7.6 does not pass a timeout to ``Session.request``.  A
+    process-wide default keeps a stalled Baidu endpoint from holding a worker
+    forever while preserving any shorter timeout explicitly supplied by the
+    application.
+    """
+    session_class = requests.sessions.Session
+    if getattr(session_class, '_baidu_autosave_timeout_installed', False):
+        return
+
+    original_request = session_class.request
+
+    def request_with_timeout(session, method, url, **kwargs):
+        kwargs.setdefault('timeout', (connect_timeout, read_timeout))
+        return original_request(session, method, url, **kwargs)
+
+    session_class.request = request_with_timeout
+    session_class._baidu_autosave_timeout_installed = True
+
+
+_install_default_http_timeout()
 
 def _format_transfer_error(error_str):
     """格式化转存错误信息，将百度API返回的模糊错误信息转换为更清晰的提示"""
@@ -89,10 +117,14 @@ class BaiduStorage:
         # ConfigManager is the single source of truth for config
         self._config_mgr = ConfigManager()
         self.run_store = RunStore()
+        self.active_tasks = ActiveTaskRegistry()
         # All config reads go through _config_mgr; never hold a stale copy
         self._refresh_config()
         # 确保所有任务都有 task_uid
-        if self._ensure_task_uids():
+        config_changed = self._ensure_task_uids()
+        if self._recover_interrupted_tasks():
+            config_changed = True
+        if config_changed:
             self.config = self._config_mgr.import_and_save_config(self.config)
         self.client = None
         self._init_client()
@@ -105,6 +137,26 @@ class BaiduStorage:
         self._user_info_cache = None
         self._user_info_cache_time = 0
         self._cache_ttl = 30  # 缓存有效期（秒）
+
+    def _recover_interrupted_tasks(self):
+        """Convert persisted ``running`` states left by a process restart."""
+        changed = False
+        for task in self.config.get('baidu', {}).get('tasks', []):
+            if task.get('status') == 'running':
+                task['status'] = 'cancelled'
+                task['message'] = '服务重启，原执行任务已停止'
+                task.pop('error', None)
+                changed = True
+        return changed
+
+    def begin_task_run(self, task_uid):
+        return self.active_tasks.begin(task_uid)
+
+    def cancel_task_run(self, task_uid):
+        return self.active_tasks.cancel(task_uid)
+
+    def finish_task_run(self, task_uid, cancel_event):
+        return self.active_tasks.finish(task_uid, cancel_event)
 
     def _refresh_config(self):
         """Refresh config snapshot from ConfigManager (read-only deep copy)."""
@@ -1244,11 +1296,17 @@ class BaiduStorage:
         """
         task_config = task_config or {}
         cancel_event = task_config.get('_cancel_event') or Event()
+        timeout_event = Event()
         timeout_seconds = int(
             task_config.get('timeout_seconds') or
             self.config.get('file_operations', {}).get('task_timeout_seconds', 1800)
         )
-        timeout_timer = Timer(timeout_seconds, cancel_event.set)
+
+        def mark_timed_out():
+            timeout_event.set()
+            cancel_event.set()
+
+        timeout_timer = Timer(timeout_seconds, mark_timed_out)
         timeout_timer.daemon = True
         timeout_timer.start()
 
@@ -1278,6 +1336,11 @@ class BaiduStorage:
             selection_mode = task_config.get('selection_mode', 'all')
             selected_items = task_config.get('selected_items', [])
             save_mode = task_config.get('save_mode', 'preserve')
+            selected_root = (
+                single_selected_directory_root(selected_items)
+                if selection_mode == 'selected'
+                else None
+            )
             self._raise_if_cancelled(cancel_event)
             
             # 步骤1：访问分享链接并获取文件列表
@@ -1386,6 +1449,10 @@ class BaiduStorage:
                     clean_path = source_relative
                     if is_single_folder and '/' in clean_path:
                         clean_path = '/'.join(clean_path.split('/')[1:])
+                    elif selected_root and clean_path.startswith(selected_root + '/'):
+                        # A checked directory is the selection boundary, not an
+                        # extra destination directory.  Preserve its contents.
+                        clean_path = clean_path[len(selected_root) + 1:]
                     
                     # 🔄 新逻辑：先应用正则规则
                     should_transfer = True
@@ -1559,79 +1626,96 @@ class BaiduStorage:
                 total_files = len(transfer_list)
                 current_file = 0
                 
-                # 对每个目录进行批量转存
+                # 对每个目录进行有界批量转存。百度接口单次最多100项；使用
+                # 较小批次可以在批次间响应取消，并降低大请求长时间无日志的
+                # 情况。已经提交给百度的当前批次无法撤销。
+                file_operations = self.config.get('file_operations', {})
+                batch_size = int(
+                    file_operations.get(
+                        'transfer_batch_size', file_operations.get('batch_size', 50)
+                    )
+                )
+                batch_size = max(1, min(batch_size, 100))
                 logger.info(f"按目录分组进行转存，共 {len(grouped_transfers)} 个目录组")
                 for dir_path, fs_ids in grouped_transfers.items():
                     self._raise_if_cancelled(cancel_event)
-                    # 确保目录路径使用正斜杠
                     dir_path = dir_path.replace('\\', '/')
                     if progress_callback:
                         progress_callback('info', f'转存到目录 {dir_path} ({len(fs_ids)} 个文件)')
-                    
-                    try:
-                        logger.info(f"开始执行转存操作: 正在将 {len(fs_ids)} 个文件转存到 {dir_path}")
-                        # 确保客户端和参数都有效
-                        if temp_client and uk is not None and share_id is not None and bdstoken is not None:
+
+                    for start in range(0, len(fs_ids), batch_size):
+                        self._raise_if_cancelled(cancel_event)
+                        batch_ids = fs_ids[start:start + batch_size]
+                        batch_number = start // batch_size + 1
+                        batch_total = (len(fs_ids) + batch_size - 1) // batch_size
+                        logger.info(
+                            f"开始转存批次 {batch_number}/{batch_total}: "
+                            f"{len(batch_ids)} 个文件 -> {dir_path}"
+                        )
+
+                        if not (
+                            temp_client and uk is not None and
+                            share_id is not None and bdstoken is not None
+                        ):
+                            return {'success': False, 'error': '转存失败: 客户端或参数无效'}
+
+                        try:
                             self._transfer_shared_paths_with_retry(
                                 remotedir=dir_path,
-                                fs_ids=fs_ids,
+                                fs_ids=batch_ids,
                                 uk=int(uk),
                                 share_id=int(share_id),
                                 bdstoken=str(bdstoken),
                                 shared_url=share_url,
-                                client=temp_client
+                                client=temp_client,
                             )
                             self._raise_if_cancelled(cancel_event)
-                        else:
-                            error_msg = "转存失败: 客户端或参数无效"
-                            logger.error(error_msg)
-                            raise ValueError(error_msg)
-                        success_count += len(fs_ids)
-                        current_file += len(fs_ids)
-                        logger.success(f"转存操作成功完成: {len(fs_ids)} 个文件已转存到 {dir_path}")
-                        if progress_callback:
-                            progress_callback('success', f'成功转存到 {dir_path}')
-                    except Exception as e:
-                        if "error_code: -65" in str(e):  # 频率限制
+                        except Exception as exc:
+                            if cancel_event.is_set():
+                                raise
+                            if "error_code: -65" not in str(exc):
+                                error_msg = _format_transfer_error(str(exc))
+                                logger.error(f"转存操作失败: {dir_path} - {error_msg}")
+                                if progress_callback:
+                                    progress_callback('error', f'转存失败: {dir_path} - {error_msg}')
+                                return {'success': False, 'error': f'转存失败: {dir_path} - {error_msg}'}
+
+                            logger.warning(f"触发频率限制，等待10秒后重试: {dir_path}")
                             if progress_callback:
                                 progress_callback('warning', '触发频率限制，等待10秒后重试...')
-                            logger.warning(f"转存操作受到频率限制，等待10秒后重试: {dir_path}")
                             self._wait_or_timeout(cancel_event, 10)
                             try:
-                                logger.info(f"重试转存操作: 正在将 {len(fs_ids)} 个文件转存到 {dir_path}")
-                                # 确保客户端和参数都有效
-                                if temp_client and uk is not None and share_id is not None and bdstoken is not None:
-                                    self._transfer_shared_paths_with_retry(
-                                        remotedir=dir_path,
-                                        fs_ids=fs_ids,
-                                        uk=int(uk),
-                                        share_id=int(share_id),
-                                        bdstoken=str(bdstoken),
-                                        shared_url=share_url,
-                                        client=temp_client
-                                    )
-                                else:
-                                    error_msg = "重试转存失败: 客户端或参数无效"
-                                    logger.error(error_msg)
-                                    raise ValueError(error_msg)
-                                success_count += len(fs_ids)
-                                logger.success(f"重试转存成功: {len(fs_ids)} 个文件已转存到 {dir_path}")
-                                if progress_callback:
-                                    progress_callback('success', f'重试成功: {dir_path}')
-                            except Exception as retry_e:
-                                error_msg = _format_transfer_error(str(retry_e))
+                                self._transfer_shared_paths_with_retry(
+                                    remotedir=dir_path,
+                                    fs_ids=batch_ids,
+                                    uk=int(uk),
+                                    share_id=int(share_id),
+                                    bdstoken=str(bdstoken),
+                                    shared_url=share_url,
+                                    client=temp_client,
+                                )
+                                self._raise_if_cancelled(cancel_event)
+                            except Exception as retry_exc:
+                                if cancel_event.is_set():
+                                    raise
+                                error_msg = _format_transfer_error(str(retry_exc))
                                 logger.error(f"重试转存失败: {dir_path} - {error_msg}")
                                 if progress_callback:
                                     progress_callback('error', f'转存失败: {dir_path} - {error_msg}')
                                 return {'success': False, 'error': f'转存失败: {dir_path} - {error_msg}'}
-                        else:
-                            error_msg = _format_transfer_error(str(e))
-                            logger.error(f"转存操作失败: {dir_path} - {error_msg}")
-                            if progress_callback:
-                                progress_callback('error', f'转存失败: {dir_path} - {error_msg}')
-                            return {'success': False, 'error': f'转存失败: {dir_path} - {error_msg}'}
-                    
-                    self._wait_or_timeout(cancel_event, 1)  # 避免频率限制
+
+                        success_count += len(batch_ids)
+                        current_file += len(batch_ids)
+                        logger.success(
+                            f"转存批次完成: {len(batch_ids)} 个文件，"
+                            f"总进度 {current_file}/{total_files}"
+                        )
+                        if progress_callback:
+                            progress_callback(
+                                'info', f'已提交转存 {current_file}/{total_files} 个文件'
+                            )
+                        if current_file < total_files:
+                            self._wait_or_timeout(cancel_event, 1)
                 
                 # 重命名属于第4步的内部阶段
                 logger.info("=== 【步骤4/4】处理转存后的重命名 ===")
@@ -1800,8 +1884,10 @@ class BaiduStorage:
                 
             except Exception as e:
                 error_msg = str(e)
-                if isinstance(e, TimeoutError) or cancel_event.is_set():
+                if timeout_event.is_set():
                     return {'success': False, 'timed_out': True, 'error': '任务执行超时'}
+                if cancel_event.is_set():
+                    return {'success': False, 'cancelled': True, 'error': '任务已取消'}
                 # 使用新的错误解析函数
                 parsed_error = self._parse_share_error(error_msg)
                 if "error_code: 115" in error_msg:
@@ -1811,8 +1897,10 @@ class BaiduStorage:
             
         except Exception as e:
             logger.error(f"转存分享文件失败: {str(e)}")
-            if isinstance(e, TimeoutError) or cancel_event.is_set():
+            if timeout_event.is_set():
                 return {'success': False, 'timed_out': True, 'error': '任务执行超时'}
+            if cancel_event.is_set():
+                return {'success': False, 'cancelled': True, 'error': '任务已取消'}
             parsed_error = self._parse_share_error(str(e))
             return {'success': False, 'error': parsed_error}
         finally:

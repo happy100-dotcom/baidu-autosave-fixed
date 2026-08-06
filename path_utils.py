@@ -225,6 +225,12 @@ def safe_join_save_dir(save_dir, save_name):
     if not valid:
         raise ValueError(f'Invalid save_name: {error}')
 
+    # The UI describes save_name as the final child folder.  Treat an already
+    # selected folder with the same name as idempotent instead of silently
+    # producing /name/name when a user selects that folder in the picker.
+    if posixpath.basename(save_dir) == cleaned:
+        return save_dir
+
     return safe_join(save_dir, cleaned)
 
 
@@ -243,6 +249,31 @@ def is_share_path_selected(relative_path, selection_mode, selected_items):
         ):
             return True
     return False
+
+
+def single_selected_directory_root(selected_items):
+    """Return the sole minimal selected directory, if there is one.
+
+    Element Plus reports a checked directory together with all of its checked
+    descendants.  Collapsing that redundant selection lets preserve mode copy
+    the directory contents without adding the selected root name a second time.
+    """
+    normalized = []
+    for item in selected_items or []:
+        if not isinstance(item, dict) or item.get('kind') not in ('file', 'dir'):
+            continue
+        path = normalize_share_relative_path(item.get('path', ''))
+        normalized.append((path, item['kind']))
+
+    minimal = []
+    for path, kind in sorted(normalized, key=lambda value: (value[0].count('/'), value[0])):
+        if any(path == parent or path.startswith(parent + '/') for parent, _ in minimal):
+            continue
+        minimal.append((path, kind))
+
+    if len(minimal) == 1 and minimal[0][1] == 'dir':
+        return minimal[0][0]
+    return None
 
 
 def compute_final_dir(save_dir, save_name, flatten):

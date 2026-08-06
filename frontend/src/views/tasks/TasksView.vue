@@ -333,6 +333,7 @@
 
     <!-- 添加/编辑任务对话框 -->
     <AddTaskDialog
+      :key="editingTask?.task_uid || 'new-task'"
       v-model="showAddTaskDialog"
       :task="editingTask"
       @success="handleTaskSuccess"
@@ -345,7 +346,6 @@
       :task="runningTask"
       :task-id="runningTaskId"
       @task-completed="handleTaskCompleted"
-      @task-cancelled="handleTaskCancelled"
       @update:modelValue="handleTaskRunnerClose"
     />
     
@@ -374,7 +374,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch, toRaw } from 'vue'
 import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
 import { 
   Plus, Search, VideoPlay, Delete, Edit, Share, 
@@ -588,8 +588,9 @@ const addTask = () => {
   showAddTaskDialog.value = true
 }
 
-const editTask = (task: Task) => {
-  editingTask.value = task
+const editTask = async (task: Task) => {
+  editingTask.value = structuredClone(toRaw(task))
+  await nextTick()
   showAddTaskDialog.value = true
 }
 
@@ -610,11 +611,6 @@ const handleDialogClose = (visible: boolean) => {
 const handleTaskCompleted = () => {
   // 任务完成后更新任务列表
   taskStore.fetchTasks()
-}
-
-const handleTaskCancelled = () => {
-  // 任务取消处理
-  ElMessage.info('任务已取消')
 }
 
 const handleTaskRunnerClose = () => {

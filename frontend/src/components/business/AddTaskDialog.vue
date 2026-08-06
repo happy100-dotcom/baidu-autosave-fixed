@@ -225,7 +225,9 @@ const formRules = {
 
 const finalSavePath = computed(() => {
   const base = (`/${form.save_dir || ''}`).replace(/\/+/g, '/').replace(/\/$/, '') || '/'
-  return form.save_name ? `${base === '/' ? '' : base}/${form.save_name}` : base
+  if (!form.save_name) return base
+  const lastSegment = base.split('/').filter(Boolean).at(-1)
+  return lastSegment === form.save_name ? base : `${base === '/' ? '' : base}/${form.save_name}`
 })
 
 const cronPreview = computed(() => form.schedule_rules
@@ -290,8 +292,19 @@ const loadShareTree = async () => {
 }
 
 const syncSelectedItems = () => {
+  // 编辑任务时如果分享接口暂时读取失败，保留原有选择，不能误改成“全部”。
+  if (!shareTree.value.length) return
   const checked = (shareTreeRef.value?.getCheckedNodes(false, false) || []) as ShareTreeNode[]
-  form.selected_items = checked.map(node => ({ path: node.path, kind: node.kind }))
+  const checkedByPath = new Map(checked.map(node => [node.path, node]))
+  const minimalChecked = checked.filter(node => {
+    const segments = node.path.split('/')
+    for (let index = 1; index < segments.length; index += 1) {
+      const parent = checkedByPath.get(segments.slice(0, index).join('/'))
+      if (parent?.kind === 'dir') return false
+    }
+    return true
+  })
+  form.selected_items = minimalChecked.map(node => ({ path: node.path, kind: node.kind }))
   form.selection_mode = form.selected_items.length ? 'selected' : 'all'
 }
 

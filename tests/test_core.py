@@ -17,9 +17,15 @@ except ModuleNotFoundError:
             return lambda *args, **kwargs: None
     sys.modules['loguru'] = types.SimpleNamespace(logger=_NullLogger())
 
-from path_utils import is_share_path_selected, normalize_remote_path, safe_join_save_dir
+from path_utils import (
+    is_share_path_selected,
+    normalize_remote_path,
+    safe_join_save_dir,
+    single_selected_directory_root,
+)
 from config_manager import ConfigManager
 from run_store import RunStore
+from task_runtime import ActiveTaskRegistry
 from task_schema import (
     convert_rules_to_cron_triggers,
     create_default_task,
@@ -81,6 +87,7 @@ class TaskSchemaTests(unittest.TestCase):
 class PathAndSelectionTests(unittest.TestCase):
     def test_save_name_is_one_safe_subdirectory(self):
         self.assertEqual('/我的资源/电影/新剧集', safe_join_save_dir('/我的资源/电影', '新剧集'))
+        self.assertEqual('/我的资源/动漫/凡人修仙传', safe_join_save_dir('/我的资源/动漫/凡人修仙传', '凡人修仙传'))
         with self.assertRaises(ValueError):
             safe_join_save_dir('/我的资源', '../逃逸')
 
@@ -91,6 +98,16 @@ class PathAndSelectionTests(unittest.TestCase):
         selected = [{'path': '剧集/第一季', 'kind': 'dir'}]
         self.assertTrue(is_share_path_selected('剧集/第一季/01.mp4', 'selected', selected))
         self.assertFalse(is_share_path_selected('剧集/第二季/01.mp4', 'selected', selected))
+
+    def test_checked_directory_descendants_collapse_to_one_root(self):
+        selected = [
+            {'path': '凡人修仙传', 'kind': 'dir'},
+            {'path': '凡人修仙传/01-99', 'kind': 'dir'},
+            {'path': '凡人修仙传/01-99/01.mp4', 'kind': 'file'},
+        ]
+        self.assertEqual('凡人修仙传', single_selected_directory_root(selected))
+        selected.append({'path': '其他.mp4', 'kind': 'file'})
+        self.assertIsNone(single_selected_directory_root(selected))
 
     def test_flatten_collision_key_detects_duplicate_basenames(self):
         sources = ['甲/同名.mp4', '乙/同名.mp4']
@@ -132,6 +149,18 @@ class RunStoreTests(unittest.TestCase):
         store.begin('task-1')
         self.assertEqual('running', store.overlay(task)['status'])
         self.assertEqual(original, task)
+
+
+class ActiveTaskRegistryTests(unittest.TestCase):
+    def test_duplicate_run_is_rejected_and_cancel_sets_event(self):
+        registry = ActiveTaskRegistry()
+        event = registry.begin('task-1')
+        self.assertIsNotNone(event)
+        self.assertIsNone(registry.begin('task-1'))
+        self.assertTrue(registry.cancel('task-1'))
+        self.assertTrue(event.is_set())
+        self.assertTrue(registry.finish('task-1', event))
+        self.assertFalse(registry.is_active('task-1'))
 
 
 class ConfigManagerTests(unittest.TestCase):
