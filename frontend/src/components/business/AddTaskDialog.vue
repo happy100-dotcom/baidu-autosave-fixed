@@ -17,7 +17,7 @@
           placeholder="https://pan.baidu.com/s/xxx?pwd=1234"
           clearable
           @blur="handleShareUrlBlur"
-          @paste="setTimeout(handleShareUrlBlur, 50)"
+          @paste="handlePaste"
         />
       </el-form-item>
 
@@ -252,44 +252,66 @@ const panBreadcrumbs = computed(() => {
 // - ????: "??????????????xxx?, ???@@xxxx&????"
 // - ??: @@xxxx&
 // - ???? pan.baidu.com ?????
+// ?????????????????????
+// ????:
+// - ????: https://pan.baidu.com/s/xxx?pwd=1234
+// - ???: https://pan.baidu.com/s/1xxx
+// - ????: "??????????????xxx?, ???@@xxxx&"
+// - ????1: ???@@??????????%
+// - ????2: ???@@??????????&
+// - ????3: ????????????
+// Auto-extract Baidu Pan link and password from pasted text.
+// Supported formats:
+// - Full URL: https://pan.baidu.com/s/xxx?pwd=1234
+// - Short URL: https://pan.baidu.com/s/1xxx
+// - Share text: "I shared file \"xxx\" via Baidu Pan, 口令：@@xxxx&"
+// - 口令 format 1: 口令：@@再现须密长方微真喀戈%
+// - 口令 format 2: 口令：@@软何贮乏丨丢差贵么剫&
+// - 口令 format 3: 口令： directly followed by chars
+// Auto-extract Baidu Pan link and password from pasted text.
+// Supported formats:
+// - Full URL: https://pan.baidu.com/s/xxx?pwd=1234
+// - Short URL: https://pan.baidu.com/s/1xxx
+// - Share text with kouling
 const extractPanLink = (text: string): { url: string; pwd: string } => {
   let url = ''
   let pwd = ''
 
-  // 1. ????????????
-  const urlMatch = text.match(/https?://pan\.baidu\.com/s/(?:init\?surl=)?([a-zA-Z0-9_-]+)/)
+  // 1. Extract Baidu Pan share URL
+  const urlMatch = text.match(/https?:\/\/pan\.baidu\.com\/s\/(?:init\?surl=)?([a-zA-Z0-9_-]+)/)
   if (urlMatch) {
     url = urlMatch[0].includes('surl=') 
       ? `https://pan.baidu.com/s/${urlMatch[1]}`
       : urlMatch[0].split('?')[0].split('#')[0]
   }
 
-  // 2. ?????? pwd ?????
+  // 2. Extract pwd from URL parameter
   const pwdParamMatch = text.match(/[?&]pwd=([a-zA-Z0-9]+)/)
   if (pwdParamMatch) {
     pwd = pwdParamMatch[1]
   }
 
-  // 3. ???? pwd ?????????
-  // ????:
-  //   - ???@@??????????&
-  //   - ???xxx
-  //   - ????xxx
+  // 3. Extract kouling from "口令：" prefix
   if (!pwd) {
-    // ??? @@xxxx& ?????????
-    const codeMatch = text.match(/@@([^&\s]+)&/)
-    if (codeMatch) {
-      pwd = codeMatch[1]
-    } else {
-      // ?? ??/???[:?]\s*([a-zA-Z0-9一-鿿]+)
-      const pwdTextMatch = text.match(/(?:??|???|??)[\s:?]*([a-zA-Z0-9一-鿿]{2,12})/)
-      if (pwdTextMatch) pwd = pwdTextMatch[1]
+    const match = text.match(/\u53e3\u4ee4[\s:\uff1a]*([^\s\uff0c\u3002\uff01\uff1f,.;\u3001]+)/)
+    if (match) {
+      let raw = match[1].trim()
+      raw = raw.replace(/^@@+/, '')
+      raw = raw.replace(/[&%]$/, '')
+      if (raw) pwd = raw
     }
   }
 
-  // 4. ????????????????????????????surl?
+  // 4. Try @@xxx& or @@xxx% format
+  if (!pwd) {
+    const codeMatch = text.match(/@@([^&%\s]+)[&%]?/)
+    if (codeMatch) {
+      pwd = codeMatch[1].replace(/[&%]$/, '')
+    }
+  }
+
+  // 5. If no URL found, try to extract surl from text
   if (!url) {
-    // ?????? /s/xxx ??
     const surlMatch = text.match(/s\/([a-zA-Z0-9_-]{6,})/)
     if (surlMatch) {
       url = `https://pan.baidu.com/s/${surlMatch[1]}`
@@ -311,6 +333,11 @@ const splitShareUrl = () => {
     // 表单校验会给出用户可读的错误。
   }
   return { url: form.url, pwd: form.pwd.trim() }
+}
+
+const handlePaste = () => {
+  // 粘贴后等一下让 v-model 更新，再自动提取链接和口令
+  setTimeout(() => handleShareUrlBlur(), 50)
 }
 
 const handleShareUrlBlur = async () => {
