@@ -351,14 +351,22 @@ const resetForm = () => {
 }
 
 const loadTaskData = (task: Task) => {
-  Object.assign(form, {
-    name: task.name || '', url: task.url, pwd: task.pwd || '', save_dir: task.save_dir,
-    save_name: task.save_name || '', save_mode: task.save_mode || 'preserve',
-    selection_mode: task.selection_mode || 'all', selected_items: task.selected_items ? [...task.selected_items] : [],
-    schedule_mode: task.schedule_mode || 'inherit', schedule_rules: task.schedule_rules ? structuredClone(task.schedule_rules) : [],
-    timeout_seconds: task.timeout_seconds || 1800, category: task.category || '',
-    regex_pattern: task.regex_pattern || '', regex_replace: task.regex_replace || ''
-  })
+  // Use direct property assignment instead of Object.assign to ensure
+  // Vue 3 reactive proxy setters are triggered correctly for every field.
+  form.name = task.name || ''
+  form.url = task.url
+  form.pwd = task.pwd || ''
+  form.save_dir = task.save_dir
+  form.save_name = task.save_name || ''
+  form.save_mode = task.save_mode || 'preserve'
+  form.selection_mode = task.selection_mode || 'all'
+  form.selected_items = task.selected_items ? [...task.selected_items] : []
+  form.schedule_mode = task.schedule_mode || 'inherit'
+  form.schedule_rules = task.schedule_rules ? structuredClone(task.schedule_rules) : []
+  form.timeout_seconds = task.timeout_seconds || 1800
+  form.category = task.category || ''
+  form.regex_pattern = task.regex_pattern || ''
+  form.regex_replace = task.regex_replace || ''
 }
 
 const handleSubmit = async () => {
@@ -389,10 +397,31 @@ const handleSubmit = async () => {
 
 const handleCancel = () => { visible.value = false }
 
-watch([() => props.task, visible], async ([task, isVisible]) => {
+// only in visible change trigger backfill
+// add immediate:true because :key change causes component destroy-recreate,
+// new component mount time visible already true, without immediate will not trigger
+watch(visible, async (isVisible) => {
   if (!isVisible) return
-  if (task) loadTaskData(task)
-  else resetForm()
+  // edit: fetch fresh task data from API to backfill (more reliable than props),
+  // avoiding Object.assign on reactive form failing to set fields
+  if (props.task && props.task.task_uid) {
+    let loaded = false
+    try {
+      const response = await apiService.getTaskStatus(props.task.task_uid)
+      if (response.success) {
+        const taskData = response.status || response.data
+        if (taskData) {
+          loadTaskData(taskData)
+          loaded = true
+        }
+      }
+    } catch (e) {
+      console.error('fetch task data failed, fallback to props.task:', e)
+    }
+    if (!loaded) loadTaskData(props.task)
+  } else {
+    resetForm()
+  }
   await nextTick()
   if (form.url) await loadShareTree()
 }, { immediate: true })
