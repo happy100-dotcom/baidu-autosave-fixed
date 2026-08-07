@@ -435,9 +435,11 @@ def _merge_optional_field(existing_value, incoming_value):
     这里规定：只有提交值非空时才更新；提交值为空且原有值非空时，
     保留原有值，防止回填失败导致数据丢失。
     """
-    value = str(incoming_value).strip() if incoming_value is not None else ''
-    if value == '' and existing_value:
-        return existing_value
+    # None 表示前端未提交该字段，保留原值
+    if incoming_value is None:
+        return existing_value if existing_value else ''
+    # 空字符串表示用户主动想要清空，应该允许
+    value = str(incoming_value).strip()
     return value
 
 

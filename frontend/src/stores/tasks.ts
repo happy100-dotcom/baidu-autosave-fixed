@@ -171,7 +171,19 @@ export const useTaskStore = defineStore('tasks', () => {
     try {
       const response = await apiService.updateTask(taskId, taskData)
       if (response.success) {
-        await fetchTasks() // 重新获取任务列表
+        // 直接用后端返回的完整任务数据更新本地 store，不依赖 fetchTasks 网络请求。
+        // 这样即使后续 fetchTasks 因网络波动失败，编辑弹窗下次打开时也能显示最新数据。
+        const updatedTask = response.task as Task | undefined
+        if (updatedTask && updatedTask.task_uid) {
+          const idx = tasks.value.findIndex(t => t.task_uid === updatedTask.task_uid)
+          if (idx !== -1) {
+            tasks.value[idx] = updatedTask
+          } else {
+            await fetchTasks()
+          }
+        } else {
+          await fetchTasks()
+        }
         return true
       } else {
         throw new Error(response.message || '更新任务失败')
