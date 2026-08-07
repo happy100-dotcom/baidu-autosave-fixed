@@ -589,7 +589,20 @@ const addTask = () => {
 }
 
 const editTask = async (task: Task) => {
-  editingTask.value = structuredClone(toRaw(task))
+  // 用 JSON 深拷贝而不是 structuredClone：
+  // structuredClone 在遇到 undefined / 函数等值时可能抛 DataCloneError，
+  // 导致 editingTask 保持 null，编辑弹窗被当作“新增”重置，所有字段为空。
+  let cloned: Task | null = null
+  try {
+    cloned = JSON.parse(JSON.stringify(toRaw(task)))
+  } catch {
+    try {
+      cloned = { ...toRaw(task) } as Task
+    } catch {
+      cloned = null
+    }
+  }
+  editingTask.value = cloned
   await nextTick()
   showAddTaskDialog.value = true
 }
