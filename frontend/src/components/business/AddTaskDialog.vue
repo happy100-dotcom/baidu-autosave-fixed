@@ -17,6 +17,7 @@
           placeholder="https://pan.baidu.com/s/xxx?pwd=1234"
           clearable
           @blur="handleShareUrlBlur"
+          @paste="setTimeout(handleShareUrlBlur, 50)"
         />
       </el-form-item>
 
@@ -244,6 +245,60 @@ const panBreadcrumbs = computed(() => {
   return parts.map((name, index) => ({ name, path: `/${parts.slice(0, index + 1).join('/')}` }))
 })
 
+// ?????????????????????
+// ????:
+// - ????: https://pan.baidu.com/s/xxx?pwd=1234
+// - ???: https://pan.baidu.com/s/1xxx
+// - ????: "??????????????xxx?, ???@@xxxx&????"
+// - ??: @@xxxx&
+// - ???? pan.baidu.com ?????
+const extractPanLink = (text: string): { url: string; pwd: string } => {
+  let url = ''
+  let pwd = ''
+
+  // 1. ????????????
+  const urlMatch = text.match(/https?://pan\.baidu\.com/s/(?:init\?surl=)?([a-zA-Z0-9_-]+)/)
+  if (urlMatch) {
+    url = urlMatch[0].includes('surl=') 
+      ? `https://pan.baidu.com/s/${urlMatch[1]}`
+      : urlMatch[0].split('?')[0].split('#')[0]
+  }
+
+  // 2. ?????? pwd ?????
+  const pwdParamMatch = text.match(/[?&]pwd=([a-zA-Z0-9]+)/)
+  if (pwdParamMatch) {
+    pwd = pwdParamMatch[1]
+  }
+
+  // 3. ???? pwd ?????????
+  // ????:
+  //   - ???@@??????????&
+  //   - ???xxx
+  //   - ????xxx
+  if (!pwd) {
+    // ??? @@xxxx& ?????????
+    const codeMatch = text.match(/@@([^&\s]+)&/)
+    if (codeMatch) {
+      pwd = codeMatch[1]
+    } else {
+      // ?? ??/???[:?]\s*([a-zA-Z0-9一-鿿]+)
+      const pwdTextMatch = text.match(/(?:??|???|??)[\s:?]*([a-zA-Z0-9一-鿿]{2,12})/)
+      if (pwdTextMatch) pwd = pwdTextMatch[1]
+    }
+  }
+
+  // 4. ????????????????????????????surl?
+  if (!url) {
+    // ?????? /s/xxx ??
+    const surlMatch = text.match(/s\/([a-zA-Z0-9_-]{6,})/)
+    if (surlMatch) {
+      url = `https://pan.baidu.com/s/${surlMatch[1]}`
+    }
+  }
+
+  return { url, pwd }
+}
+
 const splitShareUrl = () => {
   const raw = form.url.trim().split('#')[0]
   try {
@@ -260,6 +315,14 @@ const splitShareUrl = () => {
 
 const handleShareUrlBlur = async () => {
   if (!form.url) return
+  // ????????????????????????
+  if (!form.url.startsWith('http')) {
+    const extracted = extractPanLink(form.url)
+    if (extracted.url) {
+      form.url = extracted.url
+      if (extracted.pwd && !form.pwd) form.pwd = extracted.pwd
+    }
+  }
   const { url, pwd } = splitShareUrl()
   try {
     const response = await apiService.getShareInfo(url, pwd)
