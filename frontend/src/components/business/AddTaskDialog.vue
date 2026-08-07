@@ -273,6 +273,11 @@ const panBreadcrumbs = computed(() => {
 // - Full URL: https://pan.baidu.com/s/xxx?pwd=1234
 // - Short URL: https://pan.baidu.com/s/1xxx
 // - Share text with kouling
+// Auto-extract Baidu Pan link and password from pasted text.
+// Supported formats:
+// - Full URL: https://pan.baidu.com/s/xxx?pwd=1234
+// - Share text: "link + kouling"
+// - Kouling only: kouling + @@xxx& or !!xxx%
 const extractPanLink = (text: string): { url: string; pwd: string } => {
   let url = ''
   let pwd = ''
@@ -291,26 +296,33 @@ const extractPanLink = (text: string): { url: string; pwd: string } => {
     pwd = pwdParamMatch[1]
   }
 
-  // 3. Extract kouling from "口令：" prefix
+  // 3. Extract kouling from various formats
   if (!pwd) {
-    const match = text.match(/\u53e3\u4ee4[\s:\uff1a]*([^\s\uff0c\u3002\uff01\uff1f,.;\u3001]+)/)
-    if (match) {
-      let raw = match[1].trim()
-      raw = raw.replace(/^@@+/, '')
-      raw = raw.replace(/[&%]$/, '')
+    // Format 1: kouling\uff1a@@xxx&  or  kouling\uff1a!!xxx%
+    // Match after "kouling" with any prefix chars (@@, !! etc.)
+    const koulingMatch = text.match(/\u53e3\u4ee4[\s:\uff1a]*([@!]+[^\s\uff0c\u3002\uff01\uff1f,.;\u3001&%]+)[&%]?/)
+    if (koulingMatch) {
+      let raw = koulingMatch[1].trim()
+      // Remove leading @@, !!, etc.
+      raw = raw.replace(/^[@!]+/, '')
       if (raw) pwd = raw
     }
   }
 
-  // 4. Try @@xxx& or @@xxx% format
+  // 4. Try @@xxx& or @@xxx% or !!xxx% format anywhere in text
   if (!pwd) {
     const codeMatch = text.match(/@@([^&%\s]+)[&%]?/)
     if (codeMatch) {
       pwd = codeMatch[1].replace(/[&%]$/, '')
+    } else {
+      const exclMatch = text.match(/!!([^&%\s]+)[&%]?/)
+      if (exclMatch) {
+        pwd = exclMatch[1].replace(/[&%]$/, '')
+      }
     }
   }
 
-  // 5. If no URL found, try to extract surl from text
+  // 5. Try to extract surl from text if no full URL found
   if (!url) {
     const surlMatch = text.match(/s\/([a-zA-Z0-9_-]{6,})/)
     if (surlMatch) {
@@ -342,13 +354,13 @@ const handlePaste = () => {
 
 const handleShareUrlBlur = async () => {
   if (!form.url) return
-  // ????????????????????????
-  if (!form.url.startsWith('http')) {
-    const extracted = extractPanLink(form.url)
-    if (extracted.url) {
-      form.url = extracted.url
-      if (extracted.pwd && !form.pwd) form.pwd = extracted.pwd
-    }
+  // Always try to extract link and kouling from the input text
+  const extracted = extractPanLink(form.url)
+  if (extracted.url) {
+    form.url = extracted.url
+  }
+  if (extracted.pwd && !form.pwd) {
+    form.pwd = extracted.pwd
   }
   const { url, pwd } = splitShareUrl()
   try {
