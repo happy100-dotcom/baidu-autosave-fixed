@@ -2413,6 +2413,103 @@ def share_task():
             return jsonify({'success': False, 'message': f'生成分享链接失败: {str(e)}'})
     return jsonify({'success': False, 'message': '任务不存在'}), 404
 
+
+# ??????????
+# ??: ???????surl (????ID)
+# ??: ?? -> ????? -> ?????
+
+# ??? (??base62 + ????)
+_KOUILING_CHARS = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+# ???????????????
+_KOUILING_TABLES = [
+    "一丁丂七丄丅丆万丈三上下丌不与丏丐丑丒专且丕世丗丘丙业丛东丝丞丟丠両丢丣两严並丧丨丩个丫丬中丮丯丰丱串丳临丵丶丷丸丹为主丼丽",
+    # ?????????2: ?"?"???62???
+    "的一了是我不在有人来他这上着们个地到子说去得你下自之么正子小那会然也中最要过想出看时起学",
+]
+
+# ????
+def _try_decode_kouling(kouling_text):
+    """尝试用多种编码表解码百度网盘口令，返回 surl（分享链接 ID）"""
+    for table in _KOUILING_TABLES:
+        try:
+            result = ""
+            for c in kouling_text:
+                idx = table.find(c)
+                if idx >= 0 and idx < 62:
+                    result += _KOUILING_CHARS[idx]
+                else:
+                    result = ""
+                    break
+            if result:
+                return result
+        except Exception:
+            continue
+    return None
+
+
+@app.route('/api/share/resolve-kouling', methods=['POST'])
+@login_required
+@handle_api_error
+def resolve_kouling():
+    """解析百度网盘口令，返回完整分享链接和提取码。"""
+    data = request.get_json() or {}
+    text = str(data.get('text', '')).strip()
+    if not text:
+        return jsonify({'success': False, 'message': '请提供口令文本'}), 422
+
+    # 从文本中提取口令
+    import re
+    kouling = None
+    pwd = None
+
+    # 1. 尝试提取 "??口令" 后的内容
+    match = re.search(r'\u53e3\u4ee4[\s:\uff1a]*([@!]*[^\s\uff0c\u3002\uff01\uff1f,.;\u3001&%]+)', text)
+    if match:
+        raw = match.group(1).strip()
+        # 去掉 @@ !! 等前缀
+        raw = re.sub(r'^[@!]+', '', raw)
+        if raw:
+            kouling = raw
+
+    # 2. 尝试提取 @@xxx& 格式
+    if not kouling:
+        match = re.search(r'@@([^&%\s]+)[&%]?', text)
+        if match:
+            kouling = match.group(1)
+
+    # 3. 提取 pwd
+    match = re.search(r'[?&]pwd=([a-zA-Z0-9]+)', text)
+    if match:
+        pwd = match.group(1)
+
+    # 4. 提取分享链接
+    url = None
+    match = re.search(r'https?:\/\/pan\.baidu\.com\/s\/(?:1|init\?surl=)?([a-zA-Z0-9_-]+)', text)
+    if match:
+        surl = match.group(1) if match.group(0).endswith(match.group(1)) else None
+        if surl:
+            url = f'https://pan.baidu.com/s/1{surl}'
+
+    # 5. 尝试解码口令
+    if kouling:
+        decoded_surl = _try_decode_kouling(kouling)
+        if decoded_surl and not url:
+            url = f'https://pan.baidu.com/s/1{decoded_surl}'
+
+    # 6. 如果口令未被提取为 pwd，且口令不是 surl 解码结果，则作为 pwd
+    if kouling and not pwd:
+        # 口令只有当它是短句子时才是提取码 (一般2-8个字符)
+        if len(kouling) <= 8:
+            pwd = kouling
+
+    return jsonify({
+        'success': True,
+        'url': url or '',
+        'pwd': pwd or '',
+        'kouling': kouling or '',
+    })
+
 @app.route('/api/config/share', methods=['POST'])
 @login_required
 @handle_api_error

@@ -354,6 +354,18 @@ const handlePaste = () => {
 
 const handleShareUrlBlur = async () => {
   if (!form.url) return
+  // Try to resolve kouling via backend API
+  if (!form.url.startsWith('http://') && !form.url.startsWith('https://')) {
+    try {
+      const resp = await apiService.resolveKouling(form.url)
+      if (resp.success && resp.url) {
+        form.url = resp.url
+        if (resp.pwd) form.pwd = resp.pwd
+      }
+    } catch (e) {
+      console.error('resolve kouling failed:', e)
+    }
+  }
   // Always try to extract link and kouling from the input text
   const extracted = extractPanLink(form.url)
   if (extracted.url) {

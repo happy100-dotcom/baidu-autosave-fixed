@@ -134,6 +134,10 @@ export class ApiService {
     return httpClient.get(`/api/task/log/uid/${taskUid}`, undefined, timeout)
   }
 
+  async resolveKouling(text: string): Promise<ApiResponse<{ url: string; pwd: string; kouling: string }>> {
+    return httpClient.post('/api/share/resolve-kouling', { text })
+  }
+
   // 认证相关API
   async login(username: string, password: string): Promise<ApiResponse<any>> {
     return httpClient.post('/api/auth/login', { username, password })
