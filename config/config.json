@@ -1,0 +1,311 @@
+{
+  "auth": {
+    "password_hash": "",
+    "session_timeout": 3600,
+    "users": "admin"
+  },
+  "baidu": {
+    "current_user": "",
+    "tasks": [
+      {
+        "category": "",
+        "last_run": null,
+        "last_update": 1786090916,
+        "message": "",
+        "name": "仙丨逆",
+        "order": 1,
+        "pwd": "8888",
+        "raw_cron": "",
+        "regex_pattern": "(\\d+)[-_]4[kK]\\.mp4$",
+        "regex_replace": "",
+        "save_dir": "/我的资源/动漫",
+        "save_mode": "preserve",
+        "save_name": "仙逆",
+        "schedule_kind": "rules",
+        "schedule_mode": "custom",
+        "schedule_rules": [
+          {
+            "rule_uid": "1785985548476080",
+            "time": "01:00",
+            "timezone": "Asia/Shanghai",
+            "weekdays": [
+              1
+            ]
+          },
+          {
+            "rule_uid": "1786090880832027",
+            "time": "20:00",
+            "timezone": "Asia/Shanghai",
+            "weekdays": [
+              7
+            ]
+          }
+        ],
+        "selected_items": [
+          {
+            "kind": "dir",
+            "path": "仙丨逆"
+          }
+        ],
+        "selection_mode": "selected",
+        "status": "idle",
+        "task_uid": "7e8fda7cc7744963b5f7a1a939f5ab8b",
+        "timeout_seconds": 1800,
+        "url": "https://pan.baidu.com/s/1Gagff6xNMETRag-1LZepbA"
+      },
+      {
+        "category": "",
+        "last_run": null,
+        "last_update": 1786754486,
+        "message": "",
+        "name": "凡人xiu仙传",
+        "order": 2,
+        "pwd": "2025",
+        "raw_cron": "",
+        "regex_pattern": "",
+        "regex_replace": "",
+        "save_dir": "/我的资源/动漫",
+        "save_mode": "preserve",
+        "save_name": "凡人修仙传",
+        "schedule_kind": "rules",
+        "schedule_mode": "custom",
+        "schedule_rules": [
+          {
+            "rule_uid": "1786083905205014",
+            "time": "10:01",
+            "timezone": "Asia/Shanghai",
+            "weekdays": [
+              6
+            ]
+          },
+          {
+            "rule_uid": "1786090811020082",
+            "time": "01:04",
+            "timezone": "Asia/Shanghai",
+            "weekdays": [
+              7
+            ]
+          }
+        ],
+        "selected_items": [
+          {
+            "kind": "dir",
+            "path": "凡人xiu仙传"
+          }
+        ],
+        "selection_mode": "selected",
+        "status": "idle",
+        "task_uid": "c06a28efcb6b4a8186ede7d835848b68",
+        "timeout_seconds": 1800,
+        "url": "https://pan.baidu.com/s/1c9FFQR36ZfEM0ztp5xGs4Q"
+      },
+      {
+        "auto_update_date": false,
+        "category": "",
+        "last_run": null,
+        "last_update": 1787453289,
+        "message": "",
+        "min_file_date": "2026-08-11",
+        "min_file_size": "",
+        "name": "牧神记",
+        "order": 3,
+        "pwd": "1268",
+        "raw_cron": "",
+        "regex_pattern": "^.*\\.(mp4|mkv|avi)$",
+        "regex_replace": "",
+        "save_dir": "/我的资源/动漫",
+        "save_mode": "preserve",
+        "save_name": "牧神记",
+        "schedule_kind": "rules",
+        "schedule_mode": "custom",
+        "schedule_rules": [
+          {
+            "rule_uid": "1786092059559067",
+            "time": "09:00",
+            "timezone": "Asia/Shanghai",
+            "weekdays": [
+              1
+            ]
+          }
+        ],
+        "selected_items": [
+          {
+            "kind": "dir",
+            "path": "M牧神记"
+          }
+        ],
+        "selection_mode": "selected",
+        "status": "idle",
+        "task_uid": "dd594efca93b44ef8368c40a1ce9f8e3",
+        "timeout_seconds": 1800,
+        "url": "https://pan.baidu.com/s/1fq5740Pcjf2Y-Nkk9kh3BQ"
+      },
+      {
+        "auto_update_date": false,
+        "category": "",
+        "last_run": null,
+        "last_update": 1787420669,
+        "message": "",
+        "min_file_date": "2026-08-17",
+        "min_file_size": "",
+        "name": "凡人修仙传 合集 4K HDR 更至187集 最新",
+        "order": 4,
+        "pwd": "yyds",
+        "raw_cron": "",
+        "regex_pattern": "^(\\d+)-4K\\.高码率\\.mp4$",
+        "regex_replace": "",
+        "save_dir": "/我的资源/动漫/凡人修仙传111",
+        "save_mode": "preserve",
+        "save_name": "",
+        "schedule_kind": "rules",
+        "schedule_mode": "custom",
+        "schedule_rules": [
+          {
+            "rule_uid": "1787225299301054",
+            "time": "12:00",
+            "timezone": "Asia/Shanghai",
+            "weekdays": [
+              6,
+              7
+            ]
+          }
+        ],
+        "selected_items": [
+          {
+            "kind": "dir",
+            "path": "凡丨人修仙传 动漫_20260820_164511"
+          }
+        ],
+        "selection_mode": "selected",
+        "status": "idle",
+        "task_uid": "fc3365c843694a89a29c9d84256ae89a",
+        "timeout_seconds": 3600,
+        "url": "https://pan.baidu.com/s/1vQvo1pnWcUPYmpNZSTxeXw"
+      },
+      {
+        "auto_update_date": false,
+        "category": "",
+        "last_run": null,
+        "last_update": 1787453352,
+        "message": "",
+        "min_file_date": "2026-08-11",
+        "min_file_size": "",
+        "name": "凡丨人修仙传",
+        "order": 5,
+        "pwd": "8888",
+        "raw_cron": "",
+        "regex_pattern": "",
+        "regex_replace": "",
+        "save_dir": "/我的资源/动漫",
+        "save_mode": "preserve",
+        "save_name": "凡丨人修仙传",
+        "schedule_kind": "rules",
+        "schedule_mode": "custom",
+        "schedule_rules": [
+          {
+            "rule_uid": "1787419133445058",
+            "time": "09:00",
+            "timezone": "Asia/Shanghai",
+            "weekdays": [
+              6,
+              7
+            ]
+          }
+        ],
+        "selected_items": [
+          {
+            "kind": "dir",
+            "path": "凡丨人修仙传"
+          }
+        ],
+        "selection_mode": "selected",
+        "status": "idle",
+        "task_uid": "c6f9bb03fe3b4f0bab1110be098a1609",
+        "timeout_seconds": 1800,
+        "url": "https://pan.baidu.com/s/1hXEPxyZZmqspGdkNfbhfEw"
+      },
+      {
+        "auto_update_date": true,
+        "category": "",
+        "last_run": null,
+        "message": "",
+        "min_file_date": "2026-08-21",
+        "min_file_size": "500MB",
+        "name": "test_backfill_fields",
+        "order": 6,
+        "pwd": "2025",
+        "raw_cron": "",
+        "regex_pattern": "",
+        "regex_replace": "",
+        "save_dir": "/我的资源/动漫/test_backfill",
+        "save_mode": "flatten",
+        "save_name": "",
+        "schedule_kind": "rules",
+        "schedule_mode": "disabled",
+        "schedule_rules": [],
+        "selected_items": [],
+        "selection_mode": "all",
+        "status": "idle",
+        "task_uid": "a1c503fa4b6f4bd1a794087d6bea30d4",
+        "timeout_seconds": 3600,
+        "url": "https://pan.baidu.com/s/1c9FFQR36ZfEM0ztp5xGs4Q"
+      }
+    ],
+    "users": {
+      "1": {
+        "cookies": "",
+        "name": "1",
+        "user_id": "1"
+      }
+    }
+  },
+  "config_schema_version": 2,
+  "cron": {
+    "auto_install": true,
+    "default_schedule": [
+      "0 21 * * *",
+      "0 1 * * *",
+      "0 19 * * 0",
+      "0 1 * * 1",
+      "0 19 * * 6",
+      "0 1 * * 0"
+    ]
+  },
+  "file_operations": {
+    "batch_size": 50,
+    "concurrent_limit": 1,
+    "rename_delay_seconds": 0.5
+  },
+  "notify": {
+    "direct_fields": {
+      "QYWX_KEY": ""
+    },
+    "enabled": true,
+    "notification_delay": 30
+  },
+  "quota_alert": {
+    "check_schedule": "0 0 * * *",
+    "enabled": true,
+    "threshold_percent": 90
+  },
+  "regex": {
+    "description": "只转存mp4文件",
+    "enabled": false,
+    "pattern": ".*\\.mp4$",
+    "replace": ""
+  },
+  "retry": {
+    "delay_seconds": 5,
+    "max_attempts": 3
+  },
+  "scheduler": {
+    "coalesce": true,
+    "max_instances": 1,
+    "max_workers": 1,
+    "misfire_grace_time": 3600
+  },
+  "share": {
+    "default_password": "1234",
+    "default_period_days": 7
+  }
+}

@@ -1,0 +1,22 @@
+version: '3'
+
+services:
+  baidu-autosave:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: baidu-autosave-fixed:local
+    container_name: baidu-autosave
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    volumes:
+      - ./config:/app/config
+      - ./log:/app/log
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - TZ=Asia/Shanghai
+      - APP_ENV=production
+      - SESSION_SECRET=${SESSION_SECRET:?请在.env中设置SESSION_SECRET}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?请在.env中设置ADMIN_PASSWORD}

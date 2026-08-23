@@ -1,0 +1,2943 @@
+from baidupcs_py.baidupcs import BaiduPCSApi
+from baidupcs_py.baidupcs.errors import BaiduPCSError
+from loguru import logger
+import json
+import os
+import time
+import re
+from notify import send as notify_send
+import posixpath
+from threading import Lock, Event, Timer
+import traceback
+import subprocess
+import shutil
+import json
+import random
+import uuid
+import copy
+from functools import wraps
+import requests
+
+from config_manager import ConfigManager
+from task_schema import (
+    generate_task_uid,
+    VALID_STATUSES,
+    validate_task,
+)
+from run_store import RunStore
+from task_runtime import ActiveTaskRegistry
+from path_utils import (
+    is_share_path_selected,
+    safe_join_save_dir,
+    normalize_share_relative_path,
+    single_selected_directory_root,
+)
+
+
+def _install_default_http_timeout(connect_timeout=10, read_timeout=30):
+    """Give third-party requests sessions a bounded default timeout.
+
+    baidupcs-py 0.7.6 does not pass a timeout to ``Session.request``.  A
+    process-wide default keeps a stalled Baidu endpoint from holding a worker
+    forever while preserving any shorter timeout explicitly supplied by the
+    application.
+    """
+    session_class = requests.sessions.Session
+    if getattr(session_class, '_baidu_autosave_timeout_installed', False):
+        return
+
+    original_request = session_class.request
+
+    def request_with_timeout(session, method, url, **kwargs):
+        kwargs.setdefault('timeout', (connect_timeout, read_timeout))
+        return original_request(session, method, url, **kwargs)
+
+    session_class.request = request_with_timeout
+    session_class._baidu_autosave_timeout_installed = True
+
+
+_install_default_http_timeout()
+
+class TaskCancelledError(Exception):
+    """Raised when a running task is cooperatively cancelled by the user.
+
+    Unlike TimeoutError, this exception is never retried and is never
+    misreported as a timeout by callers that catch ``TimeoutError``.
+    """
+
+
+def _format_transfer_error(error_str):
+    """格式化转存错误信息，将百度API返回的模糊错误信息转换为更清晰的提示"""
+    if "error_code: 4" in error_str or "存储好像出问题了" in error_str:
+        return "转存错误"
+    return error_str
+
+def api_retry(max_retries=1, delay_range=(2, 3), exclude_errors=None):
+    """
+    API重试装饰器
+    Args:
+        max_retries: 最大重试次数（默认1次，即总共执行2次）
+        delay_range: 重试延迟范围（秒），默认2-3秒
+        exclude_errors: 不需要重试的错误码列表
+    """
+    if exclude_errors is None:
+        exclude_errors = [-6, 115, 145, 200025, -9]  # 身份验证失败、分享链接失效、提取码错误、文件不存在
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exception = None
+
+            for attempt in range(max_retries + 1):  # +1 因为包含原始请求
+                try:
+                    return func(*args, **kwargs)
+                except TaskCancelledError:
+                    raise
+                except Exception as e:
+                    last_exception = e
+                    error_str = str(e)
+
+                    # 检查是否是不需要重试的错误
+                    should_skip_retry = False
+                    for error_code in exclude_errors:
+                        if f"error_code: {error_code}" in error_str or f"errno: {error_code}" in error_str:
+                            should_skip_retry = True
+                            break
+
+                    # 如果是最后一次尝试或者是不需要重试的错误，直接抛出异常
+                    if attempt == max_retries or should_skip_retry:
+                        if should_skip_retry:
+                            logger.debug(f"API调用失败，错误不需要重试: {error_str}")
+                        raise e
+
+                    # 记录重试信息
+                    delay = random.uniform(delay_range[0], delay_range[1])
+                    logger.warning(f"API调用失败，{delay:.1f}秒后进行第{attempt + 1}次重试: {error_str}")
+                    time.sleep(delay)
+
+            # 如果所有重试都失败了，抛出最后一个异常
+            raise last_exception
+
+        return wrapper
+    return decorator
+
+
+def _parse_file_size(size_str):
+    if not size_str:
+        return 0
+    size_str = size_str.strip().upper()
+    units = {'B': 1, 'KB': 1024, 'MB': 1048576, 'GB': 1073741824, 'TB': 1099511627776}
+    import re as _re
+    m = _re.match(r'^([\d.]+)\s*(B|KB|MB|GB|TB)?$', size_str)
+    if m:
+        return int(float(m.group(1)) * units.get(m.group(2) or 'B', 1))
+    return 0
+
+class BaiduStorage:
+    def __init__(self):
+        self._client_lock = Lock()  # 添加客户端初始化锁
+        # ConfigManager is the single source of truth for config
+        self._config_mgr = ConfigManager()
+        self.run_store = RunStore()
+        self.active_tasks = ActiveTaskRegistry()
+        # All config reads go through _config_mgr; never hold a stale copy
+        self._refresh_config()
+        # 确保所有任务都有 task_uid
+        config_changed = self._ensure_task_uids()
+        if self._recover_interrupted_tasks():
+            config_changed = True
+        if config_changed:
+            self.config = self._config_mgr.import_and_save_config(self.config)
+        self.client = None
+        self._init_client()
+        self.last_request_time = 0
+        self.min_request_interval = 2
+        # 添加错误跟踪
+        self.last_error = None
+        self.task_locks = {}  # 用于存储每个任务的锁
+        # 添加用户信息缓存
+        self._user_info_cache = None
+        self._user_info_cache_time = 0
+        self._cache_ttl = 30  # 缓存有效期（秒）
+
+    def _recover_interrupted_tasks(self):
+        """Convert persisted ``running`` states left by a process restart."""
+        changed = False
+        for task in self.config.get('baidu', {}).get('tasks', []):
+            if task.get('status') == 'running':
+                task['status'] = 'cancelled'
+                task['message'] = '服务重启，原执行任务已停止'
+                task.pop('error', None)
+                changed = True
+        return changed
+
+    def begin_task_run(self, task_uid):
+        return self.active_tasks.begin(task_uid)
+
+    def cancel_task_run(self, task_uid):
+        return self.active_tasks.cancel(task_uid)
+
+    def finish_task_run(self, task_uid, cancel_event):
+        return self.active_tasks.finish(task_uid, cancel_event)
+
+    def _refresh_config(self):
+        """Refresh config snapshot from ConfigManager (read-only deep copy)."""
+        self.config = self._config_mgr.config
+
+    def _save_config(self, update_scheduler=True):
+        """Save config via ConfigManager (single source of truth).
+
+        Delegates to ConfigManager.import_and_save_config() for atomic writes
+        with proper locking, fsync, and 0600 permissions.
+        """
+        candidate = copy.deepcopy(self.config)
+        try:
+            committed = self._config_mgr.import_and_save_config(candidate)
+        except Exception:
+            # Keep the manager and the mutable compatibility snapshot aligned
+            # when validation or the atomic disk write fails.
+            self._refresh_config()
+            raise
+        self.config = committed
+
+        # 通知调度器更新任务
+        if update_scheduler:
+            from scheduler import TaskScheduler
+            if hasattr(TaskScheduler, 'instance') and TaskScheduler.instance:
+                TaskScheduler.instance.update_tasks()
+            
+    def _init_client(self):
+        """初始化客户端"""
+        with self._client_lock:  # 使用锁保护初始化过程
+            try:
+                current_user = self.config['baidu'].get('current_user')
+                if not current_user:
+                    logger.error("未设置当前用户")
+                    return False
+                    
+                user_info = self.config['baidu']['users'].get(current_user)
+                if not user_info or not user_info.get('cookies'):
+                    logger.error(f"用户 {current_user} 配置无效")
+                    return False
+                    
+                cookies = self._parse_cookies(user_info['cookies'])
+                if not self._validate_cookies(cookies):
+                    logger.error("cookies 无效")
+                    return False
+                    
+                # 清除用户信息缓存
+                self._clear_user_info_cache()
+                
+                # 使用重试机制初始化客户端
+                for retry in range(3):
+                    try:
+                        self.client = BaiduPCSApi(cookies=cookies)
+                        # 验证客户端
+                        quota = self.client.quota()
+                        total_gb = round(quota[0] / (1024**3), 2)
+                        used_gb = round(quota[1] / (1024**3), 2)
+                        logger.info(f"客户端初始化成功，网盘总空间: {total_gb}GB, 已使用: {used_gb}GB")
+                        return True
+                    except Exception as e:
+                        if retry < 2:
+                            logger.warning(f"客户端初始化失败，等待重试: {str(e)}")
+                            time.sleep(3)
+                        else:
+                            logger.error(f"客户端初始化失败: {str(e)}")
+                            return False
+                            
+            except Exception as e:
+                logger.error(f"初始化客户端失败: {str(e)}")
+                return False
+            
+    def _validate_cookies(self, cookies):
+        """验证cookies是否有效
+        Args:
+            cookies: cookies字典
+        Returns:
+            bool: 是否有效
+        """
+        try:
+            required_cookies = ['BDUSS', 'STOKEN']
+            missing = [c for c in required_cookies if c not in cookies]
+            if missing:
+                logger.error(f'缺少必要的 cookies: {missing}')
+                return False
+            return True
+        except Exception as e:
+            logger.error(f"验证cookies失败: {str(e)}")
+            return False
+            
+    def _parse_cookies(self, cookies_str):
+        """解析 cookies 字符串为字典
+        Args:
+            cookies_str: cookies 字符串，格式如 'key1=value1; key2=value2'
+        Returns:
+            dict: cookies 字典
+        """
+        cookies = {}
+        if not cookies_str:
+            return cookies
+            
+        items = cookies_str.split(';')
+        for item in items:
+            if not item.strip():
+                continue
+            if '=' not in item:
+                continue
+            key, value = item.split('=', 1)
+            cookies[key.strip()] = value.strip()
+        return cookies
+        
+    def add_user_from_cookies(self, cookies_str, username=None):
+        """直接从 cookies 字符串添加用户
+        Args:
+            cookies_str: cookies 字符串
+            username: 指定用户名,可选
+        """
+        try:
+            # 解析 cookies 字符串为字典
+            cookies_dict = self._parse_cookies(cookies_str)
+            if not cookies_dict:
+                raise ValueError("无效的 cookies 格式")
+                
+            # 验证 cookies 是否有效
+            temp_api = BaiduPCSApi(cookies=cookies_dict)
+            user_info = temp_api.user_info()
+            
+            if not user_info:
+                raise ValueError("Cookies 无效")
+                
+            # 使用指定用户名或生成唯一用户名
+            if not username:
+                username = "user"
+            if username in self.config['baidu']['users']:
+                i = 1
+                while f"{username}_{i}" in self.config['baidu']['users']:
+                    i += 1
+                username = f"{username}_{i}"
+                
+            # 保存用户信息
+            self.config['baidu']['users'][username] = {
+                "cookies": cookies_str,
+                "name": username,
+                "user_id": username
+            }
+            
+            # 如果是第一个用户,设为当前用户
+            if not self.config['baidu']['current_user']:
+                self.config['baidu']['current_user'] = username
+                
+            self._save_config()
+            
+            # 如果添加的是当前用户,重新初始化客户端
+            if username == self.config['baidu']['current_user']:
+                self._init_client()
+                
+            logger.success(f"成功添加用户: {username}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"添加用户失败: {str(e)}")
+            return False
+    
+    def add_user(self, cookies=None, bduss=None, stoken=None, username=None):
+        """添加百度网盘用户
+        Args:
+            cookies: 完整的 cookies 字符串
+            bduss: BDUSS 值
+            stoken: STOKEN 值,用于分享功能
+            username: 用户名,不指定则使用百度返回的用户名
+        """
+        try:
+            if not (cookies or bduss):
+                raise ValueError("cookies 和 bduss 至少需要提供一个")
+                
+            if cookies:
+                return self.add_user_from_cookies(cookies, username)
+                
+            # 构造 cookies 字符串
+            cookies = f"BDUSS={bduss}"
+            if stoken:
+                cookies += f"; STOKEN={stoken}"
+                
+            return self.add_user_from_cookies(cookies, username)
+            
+        except Exception as e:
+            logger.error(f"添加用户失败: {str(e)}")
+            return False
+            
+    def _clear_user_info_cache(self):
+        """清除用户信息缓存"""
+        self._user_info_cache = None
+        self._user_info_cache_time = 0
+        logger.debug("已清除用户信息缓存")
+        
+    def switch_user(self, username):
+        """切换当前用户"""
+        try:
+            if username not in self.config['baidu']['users']:
+                raise ValueError(f"用户 {username} 不存在")
+                
+            self.config['baidu']['current_user'] = username
+            self._save_config()
+            self._init_client()
+            # 清除用户信息缓存
+            self._clear_user_info_cache()
+            
+            logger.success(f"已切换到用户: {username}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"切换用户失败: {str(e)}")
+            return False
+            
+    def remove_user(self, username):
+        """删除用户"""
+        try:
+            if username not in self.config['baidu']['users']:
+                raise ValueError(f"用户 {username} 不存在")
+                
+            # 不能删除当前用户
+            if username == self.config['baidu']['current_user']:
+                raise ValueError("不能删除当前使用的用户")
+                
+            del self.config['baidu']['users'][username]
+            self._save_config()
+            
+            logger.success(f"已删除用户: {username}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"删除用户失败: {str(e)}")
+            return False
+            
+    def list_users(self):
+        """获取用户列表"""
+        users = []
+        current_user = self.config['baidu'].get('current_user')
+        
+        for username, user_info in self.config['baidu'].get('users', {}).items():
+            users.append({
+                'username': username,
+                'name': user_info.get('name', username),
+                'user_id': user_info.get('user_id', username)
+            })
+        
+        return users
+            
+    def get_user_info(self):
+        """获取当前用户信息"""
+        try:
+            if not self.client:
+                return None
+            
+            # 检查缓存是否有效
+            current_time = time.time()
+            if (self._user_info_cache is not None and 
+                current_time - self._user_info_cache_time < self._cache_ttl):
+                logger.debug("使用缓存的用户信息，跳过API调用")
+                return self._user_info_cache
+            
+            # 首先尝试获取配额信息
+            try:
+                quota_info = self.client.quota()
+                if isinstance(quota_info, (tuple, list)):
+                    quota = {
+                        'total': quota_info[0],
+                        'used': quota_info[1]
+                    }
+                else:
+                    quota = quota_info
+                logger.debug("成功获取网盘配额信息")
+                
+                # 分步获取用户信息
+                try:
+                    # 1. 先获取网盘用户信息
+                    logger.debug("开始获取网盘用户信息...")
+                    pan_info = self.client._baidupcs.user_info()
+                    logger.debug(f"网盘用户信息: {pan_info}")
+                    
+                    user_id = int(pan_info["user"]["id"])
+                    user_name = pan_info["user"]["name"]
+                    
+                    # 构建并缓存用户信息
+                    user_info = {
+                        'user_name': user_name,
+                        'user_id': user_id,
+                        'quota': quota
+                    }
+                    
+                    # 更新缓存
+                    self._user_info_cache = user_info
+                    self._user_info_cache_time = current_time
+                    
+                    return user_info
+                    
+                except Exception as e:
+                    logger.warning(f"获取用户详细信息失败: {str(e)}")
+                    
+                    # 即使获取详细信息失败，也缓存基本配额信息
+                    user_info = {
+                        'user_name': '未知用户',
+                        'user_id': None,
+                        'quota': quota
+                    }
+                    self._user_info_cache = user_info
+                    self._user_info_cache_time = current_time
+                    
+                    return user_info
+                    
+            except Exception as e:
+                logger.error(f"获取网盘信息失败: {str(e)}")
+                return None
+                
+        except Exception as e:
+            logger.error(f"获取用户信息失败: {str(e)}")
+            return None
+            
+    def _save_record(self, share_url, status):
+        """保存转存记录
+        Args:
+            share_url: 分享链接
+            status: 转存状态,True表示成功,False表示失败
+        """
+        try:
+            record = {
+                "url": share_url,
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "status": "成功" if status else "失败"
+            }
+            
+            records = []
+            try:
+                with open('file_records.json', 'r', encoding='utf-8') as f:
+                    content = f.read().strip()
+                    if content:  # 只有当文件不为空时才解析
+                        records = json.loads(content)
+                    if not isinstance(records, list):
+                        records = []
+            except FileNotFoundError:
+                # 文件不存在时创建空列表
+                records = []
+                
+            records.append(record)
+            
+            with open('file_records.json', 'w', encoding='utf-8') as f:
+                json.dump(records, f, ensure_ascii=False, indent=4)
+                
+        except Exception as e:
+            logger.error(f"保存转存记录失败: {str(e)}")
+            
+    def get_max_order(self):
+        """获取当前最大的任务顺序值"""
+        try:
+            tasks = self.config['baidu'].get('tasks', [])
+            if not tasks:
+                return 0
+            return max((task.get('order', 0) for task in tasks), default=0)
+        except Exception as e:
+            logger.error(f"获取最大顺序值失败: {str(e)}")
+            return 0
+
+    def _ensure_task_uids(self, tasks=None):
+        """为任务补齐稳定标识，避免依赖可变的 order。"""
+        changed = False
+        if tasks is None:
+            tasks = self.config['baidu'].get('tasks', [])
+
+        for task in tasks:
+            if not task.get('task_uid'):
+                task['task_uid'] = generate_task_uid()
+                changed = True
+
+        return changed
+
+    def get_task_by_uid(self, task_uid):
+        """通过稳定标识查找任务。"""
+        if not task_uid:
+            return None
+
+        tasks = self.config['baidu'].get('tasks', [])
+        for task in tasks:
+            if task.get('task_uid') == task_uid:
+                return task
+
+        return None
+
+    def get_task_by_order(self, order):
+        """通过 order 查找任务。"""
+        if order is None:
+            return None
+
+        tasks = self.config['baidu'].get('tasks', [])
+        for task in tasks:
+            if task.get('order') == order:
+                return task
+
+        return None
+
+    def resolve_task(self, task_ref=None, task_uid=None, order=None, url=None, legacy=False):
+        """按 task_uid 解析任务。
+
+        Priority:
+        1. task_uid (primary key — no fallback)
+        2. legacy mode only: order, then url
+
+        Args:
+            task_ref: dict (extracts task_uid) or str (32-hex = task_uid, else url).
+            task_uid: Explicit task UID.
+            order: Legacy order number (only used if legacy=True).
+            url: Legacy URL (only used if legacy=True).
+            legacy: If True, fall back to order/url when task_uid not found.
+
+        Returns:
+            Task dict, or None.
+        """
+        if isinstance(task_ref, dict):
+            task_uid = task_uid or task_ref.get('task_uid')
+            if not legacy:
+                order = None
+                url = None
+            else:
+                order = order if order is not None else task_ref.get('order')
+                url = url or task_ref.get('url')
+        elif isinstance(task_ref, str):
+            if len(task_ref) == 32 and all(ch in '0123456789abcdef' for ch in task_ref.lower()):
+                task_uid = task_uid or task_ref
+            else:
+                if legacy:
+                    url = url or task_ref
+        elif isinstance(task_ref, int):
+            if legacy:
+                order = order if order is not None else task_ref
+
+        if task_uid:
+            task = self.get_task_by_uid(task_uid)
+            if task is not None:
+                return self.run_store.overlay(task)
+            # task_uid provided but not found — return None, never fall back
+            return None
+
+        # Legacy fallback (migration only)
+        if legacy:
+            if order is not None:
+                task = self.get_task_by_order(order)
+                if task is not None:
+                    return self.run_store.overlay(task)
+            if url:
+                tasks = self.config['baidu'].get('tasks', [])
+                for item in tasks:
+                    if item.get('url') == url:
+                        return self.run_store.overlay(item)
+
+        return None
+
+    def _update_task_orders(self):
+        """重新整理所有任务的顺序"""
+        try:
+            tasks = self.config['baidu'].get('tasks', [])
+            # 按现有order排序，没有order的排在最后
+            tasks.sort(key=lambda x: x.get('order', float('inf')))
+            # 重新分配order，从1开始
+            for i, task in enumerate(tasks, 1):
+                task['order'] = i
+            self.config['baidu']['tasks'] = tasks
+            self._save_config()
+            return True
+        except Exception as e:
+            logger.error(f"更新任务顺序失败: {str(e)}")
+            return False
+
+    def reorder_task(self, task_order, new_order):
+        """调整任务顺序
+        Args:
+            task_order: 任务的当前order
+            new_order: 新的顺序值
+        Returns:
+            bool: 是否成功
+        """
+        try:
+            tasks = self.config['baidu'].get('tasks', [])
+            
+            # 查找要移动的任务
+            task = next((t for t in tasks if t.get('order') == task_order), None)
+            if not task:
+                logger.error(f"未找到任务: order={task_order}")
+                return False
+            
+            # 如果新顺序无效，返回失败
+            max_order = len(tasks)
+            if not (1 <= new_order <= max_order):
+                logger.error(f"无效的新顺序: {new_order}, 最大值: {max_order}")
+                return False
+            
+            # 调整其他任务的顺序
+            if new_order < task_order:
+                # 向前移动：中间的任务顺序+1
+                for t in tasks:
+                    if new_order <= t.get('order', 0) < task_order:
+                        t['order'] = t.get('order', 0) + 1
+            else:
+                # 向后移动：中间的任务顺序-1
+                for t in tasks:
+                    if task_order < t.get('order', 0) <= new_order:
+                        t['order'] = t.get('order', 0) - 1
+            
+            # 设置新顺序
+            task['order'] = new_order
+            
+            # 重新排序任务列表
+            tasks.sort(key=lambda x: x.get('order', float('inf')))
+            self.config['baidu']['tasks'] = tasks
+            self._save_config()
+            
+            logger.success(f"任务重排序成功: {task_order} -> {new_order}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"调整任务顺序失败: {str(e)}")
+            return False
+
+    def add_task(self, url, save_dir, pwd=None, name=None, cron=None,
+                 category=None, regex_pattern=None, regex_replace=None, **kwargs):
+        """添加任务"""
+        try:
+            if not url or not save_dir:
+                raise ValueError("分享链接和保存目录不能为空")
+            
+            # 移除URL中的hash部分
+            url = url.split('#')[0]
+            
+            # 处理第二种格式: https://pan.baidu.com/share/init?surl=xxx&pwd=xxx
+            # 注意：这里不处理pwd参数，因为pwd由调用方传入
+            if '/share/init?' in url and 'surl=' in url:
+                import urllib.parse
+                parsed = urllib.parse.urlparse(url)
+                params = urllib.parse.parse_qs(parsed.query)
+                
+                # 提取surl参数
+                surl = params.get('surl', [''])[0]
+                
+                # 转换为第一种格式
+                if surl:
+                    url = f"https://pan.baidu.com/s/{surl}"
+            
+            # 验证URL格式（更新正则表达式以适应可能的查询参数）
+            if not re.match(r'^https?://pan\.baidu\.com/s/[a-zA-Z0-9_-]+(?:\?pwd=[a-zA-Z0-9]+)?$', url):
+                raise ValueError("无效的百度网盘分享链接格式")
+            
+            # 获取新任务的顺序值
+            new_order = self.get_max_order() + 1
+            
+            from task_schema import create_default_task
+            schedule_mode = kwargs.get('schedule_mode', 'inherit')
+            schedule_rules = kwargs.get('schedule_rules', [])
+            schedule_kind = kwargs.get('schedule_kind', 'rules')
+            raw_cron = kwargs.get('raw_cron', '')
+            if cron:
+                schedule_mode = 'custom'
+                schedule_kind = 'raw_cron'
+                raw_cron = cron
+
+            new_task = create_default_task(
+                url, save_dir, pwd, name,
+                save_name=kwargs.get('save_name', ''),
+                save_mode=kwargs.get('save_mode', 'preserve'),
+                selection_mode=kwargs.get('selection_mode', 'all'),
+                selected_items=kwargs.get('selected_items', []),
+                schedule_mode=schedule_mode,
+                schedule_rules=schedule_rules,
+                schedule_kind=schedule_kind,
+                raw_cron=raw_cron,
+                timeout_seconds=kwargs.get('timeout_seconds', 1800),
+                category=(category or '').strip(),
+                regex_pattern=(regex_pattern or '').strip(),
+                regex_replace=(regex_replace or '').strip(),
+                order=new_order,
+            )
+            
+            # 添加可选字段
+            if cron:
+                new_task['cron'] = cron
+            if category:
+                new_task['category'] = category.strip()
+            if regex_pattern:
+                new_task['regex_pattern'] = regex_pattern.strip()
+                new_task['regex_replace'] = regex_replace.strip() if regex_replace else ''
+            
+            # 新增筛选字段
+            new_task['min_file_date'] = kwargs.get('min_file_date', '')
+            new_task['min_file_size'] = kwargs.get('min_file_size', '')
+            new_task['auto_update_date'] = kwargs.get('auto_update_date', False)
+
+            # 添加任务
+            tasks = self.config['baidu'].get('tasks', [])
+            tasks.append(new_task)
+            self.config['baidu']['tasks'] = tasks
+            
+            # 保存配置
+            self._save_config()
+            
+            logger.success(f"添加任务成功: {new_task.get('name', new_task.get('task_uid'))}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"添加任务失败: {str(e)}")
+            return False
+            
+    def remove_task(self, share_url):
+        """删除转存任务（按URL，向后兼容）
+        Args:
+            share_url: 分享链接
+        Returns:
+            bool: 是否删除成功
+        """
+        try:
+            tasks = self.config['baidu']['tasks']
+            for i, task in enumerate(tasks):
+                if task['url'] == share_url:
+                    task_uid = task.get('task_uid')
+                    tasks.pop(i)
+                    self._save_config(update_scheduler=True)
+                    self.run_store.remove(task_uid)
+                    logger.success(f"删除任务成功: {share_url} (task_uid={task_uid})")
+                    return True
+            logger.warning(f"未找到任务: {share_url}")
+            return False
+        except Exception as e:
+            logger.error(f"删除任务失败: {str(e)}")
+            return False
+
+    def remove_task_by_uid(self, task_uid):
+        """删除转存任务（按稳定标识）
+        Args:
+            task_uid: 任务唯一标识
+        Returns:
+            bool: 是否删除成功
+        """
+        try:
+            tasks = self.config['baidu']['tasks']
+            for i, task in enumerate(tasks):
+                if task.get('task_uid') == task_uid:
+                    tasks.pop(i)
+                    # 重新排序
+                    for j, t in enumerate(tasks):
+                        t['order'] = j + 1
+                    self._save_config(update_scheduler=True)
+                    logger.success(f"删除任务成功: task_uid={task_uid}")
+                    return True
+            logger.warning(f"未找到任务: task_uid={task_uid}")
+            return False
+        except Exception as e:
+            logger.error(f"删除任务失败: {str(e)}")
+            return False
+            
+    def list_tasks(self):
+        """列出所有转存任务"""
+        return [self.run_store.overlay(task) for task in self.config['baidu']['tasks']]
+            
+    def _normalize_path(self, path, file_only=False):
+        """标准化路径
+        Args:
+            path: 原始路径
+            file_only: 是否只返回文件名
+        Returns:
+            str: 标准化后的路径
+        """
+        try:
+            path = str(path or '').replace('\\', '/').strip()
+            path = re.sub(r'/+', '/', path)
+            clean_path = path.strip('/')
+
+            if file_only:
+                return clean_path.split('/')[-1] if clean_path else ''
+
+            return '/' + clean_path if clean_path else '/'
+        except Exception as e:
+            logger.error(f"标准化路径失败: {str(e)}")
+            return path
+
+    def _is_missing_path_error(self, error):
+        """判断错误是否表示路径不存在。"""
+        error_text = str(error).lower()
+        return (
+            'no such file or directory' in error_text
+            or 'error_code: -9' in error_text
+            or 'error_code: 31066' in error_text
+        )
+
+    def _is_already_exists_error(self, error):
+        """判断错误是否表示目录已存在。"""
+        error_text = str(error)
+        lowered = error_text.lower()
+        return (
+            'file already exists' in lowered
+            or 'error_code: 31061' in lowered
+            or '文件已经存在' in error_text
+        )
+
+    def _is_uncertain_path_error(self, error):
+        """判断错误是否属于目录状态不明确的临时异常。"""
+        lowered = str(error).lower()
+        return 'error_code: 31023' in lowered
+
+    def _confirm_dir_exists(self, path, client=None, check_error=None):
+        """通过重试和父目录枚举兜底确认目录是否已存在。"""
+        try:
+            if client is None:
+                client = self.client
+
+            if self._dir_exists_via_parent_listing(path, client=client):
+                logger.debug(f"目录已存在（父目录枚举确认）: {path}")
+                return True
+
+            if check_error is not None and self._is_uncertain_path_error(check_error):
+                logger.debug(f"目录检查返回 31023，重试确认目录状态: {path}, 错误: {str(check_error)}")
+                time.sleep(0.2)
+                try:
+                    self._list_dir_entries_with_fallback(path, client=client)
+                    logger.debug(f"目录已存在（重试确认）: {path}")
+                    return True
+                except Exception as retry_error:
+                    if self._dir_exists_via_parent_listing(path, client=client):
+                        logger.debug(f"目录已存在（重试后父目录枚举确认）: {path}")
+                        return True
+                    logger.debug(f"目录重试确认仍未命中: {path}, 错误: {str(retry_error)}")
+        except Exception as confirm_error:
+            logger.debug(f"确认目录存在失败: {path}, 错误: {str(confirm_error)}")
+
+        return False
+
+    def _get_list_entry_path(self, item):
+        """提取目录枚举结果中的路径。"""
+        if isinstance(item, dict):
+            return str(item.get('path', '') or '')
+        return str(getattr(item, 'path', '') or '')
+
+    def _is_list_entry_dir(self, item):
+        """判断目录枚举结果是否为目录。"""
+        if isinstance(item, dict):
+            return bool(item.get('isdir', 0) == 1 or item.get('is_dir', False))
+        return bool(getattr(item, 'is_dir', False) or getattr(item, 'isdir', 0) == 1)
+
+    def _is_list_entry_file(self, item):
+        """判断目录枚举结果是否为文件。"""
+        if isinstance(item, dict):
+            return bool(item.get('isdir', 0) == 0 and not item.get('is_dir', False))
+        return bool(getattr(item, 'is_file', False) or not self._is_list_entry_dir(item))
+
+    def _list_dir_entries_via_pan_api(self, path, client=None):
+        """使用 pan API 枚举目录内容，规避 PCS list 对部分路径返回 31023 的问题。"""
+        if client is None:
+            client = self.client
+
+        path = self._normalize_path(path)
+        raw_client = getattr(client, '_baidupcs', None)
+        if raw_client is None:
+            raise RuntimeError('当前客户端不支持 pan API 目录枚举')
+
+        url = 'https://pan.baidu.com/api/list'
+        page = 1
+        page_size = 100
+        entries = []
+
+        while True:
+            response = raw_client._request_get(url, params={
+                'dir': path,
+                'page': page,
+                'num': page_size,
+                'order': 'name',
+            })
+            data = response.json()
+            errno = data.get('errno', 0)
+            if errno not in (0, None):
+                error_msg = data.get('errmsg') or data.get('error_msg') or data.get('message') or '未知错误'
+                raise RuntimeError(f"error_code: {errno}, message: {error_msg}")
+
+            batch = data.get('list', []) or []
+            entries.extend(batch)
+            if len(batch) < page_size:
+                break
+            page += 1
+
+        logger.debug(f"通过 pan API 获取目录内容成功: {path}, 共 {len(entries)} 项")
+        return entries
+
+    def _list_dir_entries_with_fallback(self, path, client=None):
+        """优先使用 pan API 枚举目录内容，失败时回退到 PCS list。"""
+        if client is None:
+            client = self.client
+
+        path = self._normalize_path(path)
+        try:
+            return self._list_dir_entries_via_pan_api(path, client=client)
+        except Exception as pan_error:
+            if self._is_missing_path_error(pan_error):
+                raise
+
+            logger.warning(f"pan API 列目录失败，尝试使用 PCS list 回退: {path}, 错误: {str(pan_error)}")
+            try:
+                return client.list(path)
+            except Exception as pcs_error:
+                logger.debug(f"PCS list 回退列目录失败: {path}, 错误: {str(pcs_error)}")
+                raise pan_error
+
+    def _dir_exists_via_parent_listing(self, path, client=None):
+        """当直接列目录失败时，回退到父目录枚举确认目录是否存在。"""
+        try:
+            if client is None:
+                client = self.client
+
+            path = self._normalize_path(path)
+            if path == '/':
+                return True
+
+            parent_dir = self._normalize_path(posixpath.dirname(path) or '/')
+            target_name = self._normalize_path(path, file_only=True)
+
+            for item in self._list_dir_entries_with_fallback(parent_dir, client=client):
+                item_path = self._get_list_entry_path(item)
+                item_name = self._normalize_path(item_path, file_only=True)
+                if item_name == target_name and self._is_list_entry_dir(item):
+                    return True
+        except Exception as e:
+            logger.debug(f"通过父目录枚举确认目录失败: {path}, 错误: {str(e)}")
+
+        return False
+
+    def _ensure_dir_exists(self, path, client=None):
+        """确保目录存在，如果不存在则创建
+        Args:
+            path: 目录路径
+            client: 客户端实例，默认为None则使用self.client
+        Returns:
+            bool: 是否成功
+        """
+        try:
+            if client is None:
+                client = self.client
+
+            path = self._normalize_path(path)
+            if path == '/':
+                return True
+
+            try:
+                self._list_dir_entries_with_fallback(path, client=client)
+                logger.debug(f"目录已存在: {path}")
+                return True
+            except Exception as check_error:
+                if self._confirm_dir_exists(path, client=client, check_error=check_error):
+                    return True
+                if self._is_missing_path_error(check_error):
+                    logger.debug(f"目录不存在，准备尝试创建: {path}, 错误: {str(check_error)}")
+                else:
+                    logger.debug(f"目录检查未通过，准备尝试创建: {path}, 错误: {str(check_error)}")
+
+            try:
+                client.makedir(path)
+                logger.success(f"创建目录成功: {path}")
+                return True
+            except Exception as create_error:
+                error_text = str(create_error)
+                if 'error_code: 31062' in error_text:
+                    logger.error(f"目录名非法: {path}")
+                    return False
+                if self._is_already_exists_error(create_error):
+                    logger.debug(f"目录已存在（创建接口确认）: {path}")
+                    return True
+                if self._confirm_dir_exists(path, client=client, check_error=create_error):
+                    logger.debug(f"目录已存在（创建异常后确认）: {path}")
+                    return True
+
+                parent_dir = posixpath.dirname(path)
+                if parent_dir and parent_dir not in ('', path, '/'):
+                    logger.info(f"尝试先创建父目录: {parent_dir}")
+                    if self._ensure_dir_tree_exists(parent_dir, client=client):
+                        try:
+                            client.makedir(path)
+                            logger.success(f"创建目录成功: {path}")
+                            return True
+                        except Exception as retry_error:
+                            retry_text = str(retry_error)
+                            if self._is_already_exists_error(retry_error):
+                                logger.debug(f"目录已存在（重试创建时检测到）: {path}")
+                                return True
+                            if self._confirm_dir_exists(path, client=client, check_error=retry_error):
+                                logger.debug(f"目录已存在（重试创建异常后确认）: {path}")
+                                return True
+                            logger.error(f"创建目录失败: {path}, 错误: {retry_text}")
+                            return False
+
+                logger.error(f"创建目录失败: {path}, 错误: {error_text}")
+                return False
+
+        except Exception as e:
+            logger.error(f"确保目录存在时发生错误: {path}, 错误: {str(e)}")
+            return False
+
+    def _ensure_dir_tree_exists(self, path, client=None):
+        """确保目录树存在，会检查并创建所有必要的父目录
+        Args:
+            path: 目录路径
+            client: 客户端实例，默认为None则使用self.client
+        Returns:
+            bool: 是否成功
+        """
+        try:
+            if client is None:
+                client = self.client
+
+            path = self._normalize_path(path)
+
+            # 如果目录已存在，直接返回成功
+            try:
+                self._list_dir_entries_with_fallback(path, client=client)
+                logger.debug(f"目录已存在: {path}")
+                return True
+            except Exception as check_error:
+                if self._confirm_dir_exists(path, client=client, check_error=check_error):
+                    return True
+
+            # 分解路径
+            parts = path.strip('/').split('/')
+            current_path = ''
+
+            # 逐级检查和创建目录
+            for part in parts:
+                if not part:
+                    continue
+                current_path = self._normalize_path(current_path + '/' + part)
+                if not self._ensure_dir_exists(current_path, client=client):
+                    return False
+
+            return True
+
+        except Exception as e:
+            logger.error(f"创建目录树失败: {str(e)}")
+            return False
+
+    def _handle_api_error(self, error):
+        """处理API错误"""
+        error_str = str(error)
+        
+        # 常见错误码处理
+        error_map = {
+            '-6': '身份验证失败，请重新登录',
+            '-9': '文件不存在',
+            '-62': '参数错误',
+            '-65': '访问频率限制',
+            '-130': '请求错误',
+        }
+        
+        for code, msg in error_map.items():
+            if f'error_code: {code}' in error_str:
+                return code, msg
+                
+        return None, error_str
+    
+    def _parse_share_error(self, error_str):
+        """解析分享链接相关的错误信息，返回用户友好的错误消息
+        Args:
+            error_str: 原始错误信息字符串
+        Returns:
+            str: 用户友好的错误信息
+        """
+        try:
+            # 检查错误码115（分享文件禁止分享）
+            if 'error_code: 115' in error_str:
+                return '分享链接已失效（文件禁止分享）'
+            
+            # 检查错误码145或errno: 145（分享链接失效）
+            if 'error_code: 145' in error_str or "'errno': 145" in error_str:
+                return '分享链接已失效'
+            
+            # 检查错误码200025（提取码错误）
+            if 'error_code: 200025' in error_str or "'errno': 200025" in error_str:
+                return '提取码输入错误，请检查提取码'
+            
+            # 检查其他常见分享错误
+            if 'share' in error_str.lower() and 'not found' in error_str.lower():
+                return '分享链接不存在或已失效'
+                
+            if 'password' in error_str.lower() and 'wrong' in error_str.lower():
+                return '提取码错误'
+                
+            # 如果包含复杂的JSON错误信息，尝试简化
+            if '{' in error_str and 'errno' in error_str:
+                # 尝试提取错误码
+                import re
+                errno_match = re.search(r"'errno':\s*(\d+)", error_str)
+                if errno_match:
+                    errno = int(errno_match.group(1))
+                    if errno == 145:
+                        return '分享链接已失效'
+                    elif errno == 200025:
+                        return '提取码输入错误，请检查提取码'
+                    elif errno == 115:
+                        return '分享链接已失效（文件禁止分享）'
+                    else:
+                        return f'分享链接访问失败（错误码：{errno}）'
+            
+            # 如果没有匹配到特定错误，返回简化后的原始错误
+            # 移除复杂的JSON信息
+            if len(error_str) > 200 and '{' in error_str:
+                return '分享链接访问失败，请检查链接和提取码'
+            
+            return error_str
+            
+        except Exception as e:
+            logger.debug(f"解析分享错误信息失败: {str(e)}")
+            return '分享链接访问失败，请检查链接和提取码'
+
+    def _handle_folder_structure(self, shared_paths, save_dir):
+        """处理文件夹结构
+        Args:
+            shared_paths: 分享的路径列表
+            save_dir: 保存目录
+        Returns:
+            tuple: (目标目录, 是否为单文件夹)
+        """
+        try:
+            if not shared_paths:
+                return save_dir, False
+                
+            # 检查是否只有一个文件夹
+            if len(shared_paths) == 1 and shared_paths[0].is_dir:
+                # 单文件夹情况：直接使用保存目录
+                logger.info("检测到单个文件夹分享，内容将直接保存到目标目录")
+                return save_dir, True
+                
+            # 多文件/文件夹情况：保持原有结构
+            logger.info("检测到多个文件/文件夹，将保持原有目录结构")
+            return save_dir, False
+            
+        except Exception as e:
+            logger.error(f"处理文件夹结构时出错: {str(e)}")
+            return save_dir, False
+
+    def _apply_regex_rules(self, file_path, task_config):
+        """应用正则处理规则 (单个pattern+replace)
+        Args:
+            file_path: 原始文件路径
+            task_config: 任务配置（包含正则规则）
+        Returns:
+            tuple: (should_transfer, final_path)
+                should_transfer: 是否应该转存（False表示被过滤掉）
+                final_path: 处理后的文件路径
+        """
+        try:
+            # 获取正则规则
+            pattern = task_config.get('regex_pattern', '')
+            replace = task_config.get('regex_replace', '')
+            
+            if not pattern:
+                # 没有规则，直接返回原文件
+                return True, file_path
+            
+            try:
+                # 1. 尝试匹配
+                match = re.search(pattern, file_path)
+                if not match:
+                    # 匹配失败 = 文件被过滤掉
+                    logger.debug(f"文件被正则规则过滤: {file_path} (规则: {pattern})")
+                    return False, file_path
+                
+                # 2. 匹配成功，检查是否需要重命名
+                if replace and replace.strip():
+                    # 有替换内容，执行重命名
+                    new_path = re.sub(pattern, replace, file_path)
+                    if new_path != file_path:
+                        logger.debug(f"正则重命名: {file_path} -> {new_path}")
+                        return True, new_path
+                
+                # 3. 匹配成功但无重命名，返回原路径
+                return True, file_path
+                
+            except re.error as e:
+                logger.warning(f"正则表达式错误: {pattern}, 错误: {str(e)}")
+                # 正则错误时不过滤，返回原文件
+                return True, file_path
+            
+        except Exception as e:
+            logger.error(f"应用正则规则时出错: {str(e)}")
+            # 出错时返回原始路径，不影响正常流程
+            return True, file_path
+
+    @staticmethod
+    def _emit_progress(callback, status, message, step=None, code=None):
+        if not callback:
+            return
+        payload = None
+        if step is not None:
+            payload = {
+                'step': step,
+                'total_steps': 4,
+                'code': code or f'step_{step}',
+                'percent': step * 25,
+            }
+        try:
+            callback(status, message, payload)
+        except TypeError:
+            callback(status, message)
+
+    @staticmethod
+    def _raise_if_cancelled(cancel_event):
+        if cancel_event and cancel_event.is_set():
+            raise TaskCancelledError('任务已取消')
+
+    @staticmethod
+    def _wait_or_timeout(cancel_event, seconds):
+        if seconds <= 0:
+            return
+        if cancel_event and cancel_event.wait(seconds):
+            raise TaskCancelledError('任务已取消')
+
+    @staticmethod
+    def _share_relative_path(path):
+        value = str(path or '').replace('\\', '/')
+        value = re.sub(r'^/sharelink\d*-\d+/?', '', value)
+        return normalize_share_relative_path(value.lstrip('/'))
+
+    @staticmethod
+    def _path_is_selected(relative_path, selection_mode, selected_items):
+        return is_share_path_selected(relative_path, selection_mode, selected_items)
+
+    def transfer_share(self, share_url, pwd=None, new_files=None, save_dir=None, progress_callback=None, task_config=None):
+        """转存分享文件
+        Args:
+            share_url: 分享链接
+            pwd: 提取码
+            new_files: 指定要转存的文件列表
+            save_dir: 保存目录
+            progress_callback: 进度回调函数
+            task_config: 任务配置（包含正则规则等）
+        Returns:
+            dict: {
+                'success': bool,  # 是否成功
+                'message': str,   # 成功时的消息
+                'error': str,     # 失败时的错误信息
+                'skipped': bool,  # 是否跳过（没有新文件）
+                'transferred_files': list  # 成功转存的文件列表
+            }
+        """
+        task_config = task_config or {}
+        cancel_event = task_config.get('_cancel_event') or Event()
+        timeout_event = Event()
+        timeout_seconds = int(
+            task_config.get('timeout_seconds') or
+            self.config.get('file_operations', {}).get('task_timeout_seconds', 1800)
+        )
+
+        def mark_timed_out():
+            timeout_event.set()
+            cancel_event.set()
+
+        timeout_timer = Timer(timeout_seconds, mark_timed_out)
+        timeout_timer.daemon = True
+        timeout_timer.start()
+
+        try:
+            # 创建临时客户端用于本次任务执行
+            logger.info("创建临时客户端用于任务执行")
+            current_user = self.config['baidu'].get('current_user')
+            if not current_user:
+                return {'success': False, 'error': '未设置当前用户'}
+
+            user_info = self.config['baidu']['users'].get(current_user)
+            if not user_info or not user_info.get('cookies'):
+                return {'success': False, 'error': f'用户 {current_user} 配置无效'}
+
+            cookies = self._parse_cookies(user_info['cookies'])
+            if not self._validate_cookies(cookies):
+                return {'success': False, 'error': 'cookies 无效'}
+
+            # 创建临时客户端
+            temp_client = BaiduPCSApi(cookies=cookies)
+            logger.info("临时客户端创建成功")
+
+            # 规范化保存路径
+            if save_dir and not save_dir.startswith('/'):
+                save_dir = '/' + save_dir
+            save_dir = safe_join_save_dir(save_dir or '/', task_config.get('save_name', ''))
+            selection_mode = task_config.get('selection_mode', 'all')
+            selected_items = task_config.get('selected_items', [])
+            save_mode = task_config.get('save_mode', 'preserve')
+            selected_root = (
+                single_selected_directory_root(selected_items)
+                if selection_mode == 'selected'
+                else None
+            )
+            self._raise_if_cancelled(cancel_event)
+            
+            # 步骤1：访问分享链接并获取文件列表
+            logger.info(f"正在访问分享链接: {share_url}")
+            self._emit_progress(
+                progress_callback, 'info', '【步骤1/4】访问分享链接',
+                step=1, code='access_share'
+            )
+            
+            try:
+                # 访问分享链接
+                if pwd:
+                    logger.info("使用密码访问分享链接")
+                if progress_callback:
+                        progress_callback('info', f'使用密码访问分享链接')
+                self._access_shared_with_retry(share_url, pwd, client=temp_client)
+                self._raise_if_cancelled(cancel_event)
+
+                # 步骤1.1：获取分享文件列表并记录
+                logger.info("获取分享文件列表...")
+                shared_paths = self._shared_paths_with_retry(shared_url=share_url, client=temp_client)
+                self._raise_if_cancelled(cancel_event)
+                if not shared_paths:
+                    logger.error("获取分享文件列表失败")
+                    if progress_callback:
+                        progress_callback('error', '获取分享文件列表失败')
+                    return {'success': False, 'error': '获取分享文件列表失败'}
+                
+                # 记录分享文件信息
+                logger.info(f"成功获取分享文件列表，共 {len(shared_paths)} 项")
+                
+                # 获取分享信息
+                uk = shared_paths[0].uk
+                share_id = shared_paths[0].share_id
+                bdstoken = shared_paths[0].bdstoken
+                
+                # 记录共享文件详情
+                shared_files_info = []
+                for path in shared_paths:
+                    self._raise_if_cancelled(cancel_event)
+                    if path.is_dir:
+                        logger.info(f"记录共享文件夹: {path.path}")
+                        # 获取文件夹内容
+                        folder_files = self._list_shared_dir_files(path, uk, share_id, bdstoken, client=temp_client)
+                        for file_info in folder_files:
+                            shared_files_info.append(file_info)
+                            logger.debug(f"记录共享文件: {file_info['path']}")
+                    else:
+                        logger.debug(f"记录共享文件: {path.path}")
+                        shared_files_info.append({
+                            'server_filename': os.path.basename(path.path),
+                            'fs_id': path.fs_id,
+                            'path': path.path,
+                            'size': path.size,
+                            'isdir': 0,
+                            'server_mtime': getattr(path, 'server_mtime', 0) or 0
+                        })
+                
+                logger.info(f"共记录 {len(shared_files_info)} 个共享文件")
+                if progress_callback:
+                    progress_callback('info', f'获取到 {len(shared_files_info)} 个共享文件')
+                
+                # 步骤2：扫描本地目录中的文件
+                logger.info(f"【步骤2/4】扫描本地目录: {save_dir}")
+                self._emit_progress(
+                    progress_callback, 'info', f'【步骤2/4】扫描目标目录: {save_dir}',
+                    step=2, code='scan_target'
+                )
+                
+                # 获取本地文件列表
+                local_files = []
+                if save_dir:
+                    local_files = self.list_local_files(save_dir, client=temp_client)
+                    if progress_callback:
+                        progress_callback('info', f'本地目录中有 {len(local_files)} 个文件')
+                
+                # 步骤3：准备转存（对比文件、准备目录）
+                target_dir = save_dir
+                is_single_folder = (
+                    len(shared_paths) == 1 
+                    and shared_paths[0].is_dir 
+                    and not new_files
+                    and selection_mode == 'all'
+                )
+                
+                logger.info(f"【步骤3/4】准备转存: 对比文件和准备目录")
+                self._emit_progress(
+                    progress_callback, 'info', '【步骤3/4】生成并校验转存计划',
+                    step=3, code='build_plan'
+                )
+                
+                # 步骤3.1：对比文件，确定需要转存的文件
+                logger.info("开始对比共享文件和本地文件...")
+                transfer_list = []  # 存储(fs_id, dir_path, clean_path, final_path, need_rename)元组
+                rename_only_list = []  # 存储仅需重命名的文件(None, dir_path, clean_path, final_path, True)
+                destination_sources = {}
+                
+                # 使用之前收集的共享文件信息进行对比
+                for file_info in shared_files_info:
+                    self._raise_if_cancelled(cancel_event)
+                    source_relative = self._share_relative_path(file_info['path'])
+                    if not self._path_is_selected(
+                        source_relative, selection_mode, selected_items
+                    ):
+                        continue
+
+                    clean_path = source_relative
+                    if is_single_folder and '/' in clean_path:
+                        clean_path = '/'.join(clean_path.split('/')[1:])
+                    elif selected_root and clean_path.startswith(selected_root + '/'):
+                        # A checked directory is the selection boundary, not an
+                        # extra destination directory.  Preserve its contents.
+                        clean_path = clean_path[len(selected_root) + 1:]
+                    
+                    # 🔄 新逻辑：先应用正则规则
+                    should_transfer = True
+                    final_path = clean_path
+                    
+                    if task_config:
+                        should_transfer, final_path = self._apply_regex_rules(clean_path, task_config)
+                        if not should_transfer:
+                            logger.debug(f"文件被正则过滤掉: {clean_path}")
+                            if progress_callback:
+                                progress_callback('info', f'文件被正则过滤掉: {clean_path}')
+                            continue
+
+                    destination_relative = (
+                        posixpath.basename(final_path)
+                        if save_mode == 'flatten'
+                        else str(final_path).lstrip('/')
+                    )
+                    destination_key = posixpath.join(target_dir, destination_relative)
+                    previous_source = destination_sources.get(destination_key)
+                    if previous_source and previous_source != source_relative:
+                        return {
+                            'success': False,
+                            'error': (
+                                '扁平化/重命名目标发生同名冲突: '
+                                f'{previous_source} 与 {source_relative} -> {destination_key}'
+                            ),
+                        }
+                    destination_sources[destination_key] = source_relative
+                    
+                    # 🔄 改进的去重检查逻辑
+                    clean_normalized = self._normalize_path(clean_path, file_only=True)
+                    final_normalized = self._normalize_path(final_path, file_only=True)
+                    
+                    # 检查原文件是否存在
+                    original_exists = clean_normalized in local_files
+                    # 检查重命名后文件是否存在  
+                    final_exists = final_normalized in local_files
+                    
+                    if final_path != clean_path:  # 需要重命名
+                        if original_exists and not final_exists:
+                            # 原文件存在但重命名后的不存在 = 仅需重命名，不需转存
+                            logger.info(f"文件已存在但未重命名，将执行重命名: {clean_path} -> {final_path}")
+                            if progress_callback:
+                                progress_callback('info', f'文件需重命名: {clean_path} -> {final_path}')
+                            # 添加到重命名列表（不转存）
+                            rename_only_list.append((None, target_dir, clean_path, final_path, True))
+                            continue
+                        elif final_exists:
+                            # 重命名后的文件已存在
+                            logger.debug(f"重命名后文件已存在，跳过: {final_path}")
+                            if progress_callback:
+                                progress_callback('info', f'文件已存在，跳过: {final_path}')
+                            continue
+                        # else: 原文件和重命名后文件都不存在，需要转存+重命名
+                    else:  # 不需要重命名
+                        if final_exists:
+                            logger.debug(f"文件已存在，跳过: {final_path}")
+                            if progress_callback:
+                                progress_callback('info', f'文件已存在，跳过: {final_path}')
+                            continue
+                    
+                    # 检查是否在指定的文件列表中（使用原始路径检查）
+                    # === file size filter ===
+                    _min_size_str = task_config.get('min_file_size', '')
+                    if _min_size_str:
+                        _min_bytes = _parse_file_size(_min_size_str)
+                        _file_size = file_info.get('size', 0) or 0
+                        if _min_bytes and _file_size < _min_bytes:
+                            logger.info(f"\u8df3\u8fc7\u6587\u4ef6(\u592a\u5c0f): {clean_path} {_file_size}B < {_min_size_str}")
+                            if progress_callback:
+                                progress_callback('info', f'\u8df3\u8fc7(\u592a\u5c0f): {clean_path}')
+                            continue
+
+                    # === file date filter ===
+                    _min_date_str = task_config.get('min_file_date', '')
+                    if _min_date_str:
+                        try:
+                            import datetime as _dt
+                            _min_dt = _dt.datetime.strptime(_min_date_str[:10], '%Y-%m-%d')
+                            _file_mtime = file_info.get('server_mtime', 0) or 0
+                            if _file_mtime:
+                                _file_dt = _dt.datetime.fromtimestamp(_file_mtime)
+                                if _file_dt < _min_dt:
+                                    logger.info(f'skip old: {clean_path} mtime={_file_dt} < {_min_date_str}')
+                                    if progress_callback:
+                                        progress_callback('info', f'skip(old): {clean_path}')
+                                    continue
+                        except Exception as _e:
+                            logger.debug(f'date filter error: {_e}')
+
+                    if new_files is None or clean_path in new_files:
+                        # 🔄 转存时用原始目录路径，重命名在转存后处理
+                        if target_dir is not None and clean_path is not None:
+                            # 转存到原始路径的目录
+                            target_path = posixpath.join(target_dir, destination_relative)
+                            dir_path = (
+                                target_dir if save_mode == 'flatten'
+                                else posixpath.dirname(target_path).replace('\\', '/')
+                            )
+                            if save_mode == 'flatten':
+                                final_path = posixpath.basename(final_path)
+                            need_rename = (final_path != clean_path)
+                            transfer_list.append((file_info['fs_id'], dir_path, clean_path, final_path, need_rename))
+                            
+                            # 日志显示重命名信息
+                            if need_rename:
+                                logger.info(f"需要转存文件: {clean_path} -> {final_path}")
+                                if progress_callback:
+                                    progress_callback('info', f'需要转存文件: {clean_path} -> {final_path}')
+                            else:
+                                logger.info(f"需要转存文件: {final_path}")
+                                if progress_callback:
+                                    progress_callback('info', f'需要转存文件: {final_path}')
+                
+                # 处理仅需重命名的文件（无需转存）
+                rename_only_success = []
+                failed_rename_only = []  # 收集失败的重命名任务
+                if rename_only_list:
+                    logger.info(f"=== 处理仅需重命名的文件（{len(rename_only_list)}个）===")
+                    if progress_callback:
+                        progress_callback('info', f'处理仅需重命名的文件: {len(rename_only_list)}个')
+                    
+                    for _, dir_path, clean_path, final_path, _ in rename_only_list:
+                        self._raise_if_cancelled(cancel_event)
+                        retry_count = 0
+                        max_retries = 1
+                        delay_seconds = self.config.get('file_operations', {}).get('rename_delay_seconds', 0.5)
+
+                        while retry_count <= max_retries:
+                            try:
+                                original_full_path = posixpath.join(dir_path, os.path.basename(clean_path))
+                                final_full_path = posixpath.join(dir_path, os.path.basename(final_path))
+                                temp_client.rename(original_full_path, final_full_path)
+                                logger.success(f"重命名成功: {clean_path} -> {final_path}")
+                                rename_only_success.append(final_path)
+                                if delay_seconds > 0:
+                                    self._wait_or_timeout(cancel_event, delay_seconds)
+                                break
+                            except Exception as e:
+                                retry_count += 1
+                                if retry_count <= max_retries:
+                                    self._wait_or_timeout(cancel_event, delay_seconds * 2)
+                                else:
+                                    failed_rename_only.append(
+                                        (dir_path, clean_path, final_path, str(e))
+                                    )
+                                    if progress_callback:
+                                        progress_callback(
+                                            'warning', f'重命名失败，将稍后重试: {str(e)}'
+                                        )
+                
+                # 检查是否有需要转存的文件
+                if not transfer_list and not rename_only_success:
+                    if progress_callback:
+                        progress_callback('info', '没有找到需要处理的文件')
+                    return {'success': True, 'skipped': True, 'message': '没有新文件需要转存'}
+                
+                if not transfer_list and rename_only_success:
+                    # 只有重命名操作，没有转存
+                    return {
+                        'success': True,
+                        'message': f'仅重命名操作完成，共处理 {len(rename_only_success)} 个文件',
+                        'transferred_files': rename_only_success
+                    }
+                
+                if progress_callback:
+                    progress_callback('info', f'找到 {len(transfer_list)} 个新文件需要转存')
+                
+                # 步骤3.2：创建所有必要的目录
+                logger.info("确保所有目标目录存在")
+                created_dirs = set()
+                for _, dir_path, _, _, _ in transfer_list:
+                    self._raise_if_cancelled(cancel_event)
+                    if dir_path not in created_dirs:
+                        logger.info(f"检查目录: {dir_path}")
+                        if not self._ensure_dir_tree_exists(dir_path, client=temp_client):
+                            logger.error(f"创建目录失败: {dir_path}")
+                            if progress_callback:
+                                progress_callback('error', f'创建目录失败: {dir_path}')
+                            return {'success': False, 'error': f'创建目录失败: {dir_path}'}
+                        created_dirs.add(dir_path)
+                
+                # 步骤4：执行文件转存
+                logger.info(f"=== 【步骤4/4】开始执行转存操作 ===")
+                logger.info(f"共需转存 {len(transfer_list)} 个文件")
+                self._emit_progress(
+                    progress_callback, 'info',
+                    f'【步骤4/4】执行转存操作，共 {len(transfer_list)} 个文件',
+                    step=4, code='transfer'
+                )
+                
+                # 按目录分组进行转存
+                success_count = 0
+                grouped_transfers = {}
+                for fs_id, dir_path, _, _, _ in transfer_list:
+                    grouped_transfers.setdefault(dir_path, []).append(fs_id)
+                
+                total_files = len(transfer_list)
+                current_file = 0
+                
+                # 对每个目录进行有界批量转存。百度接口单次最多100项；使用
+                # 较小批次可以在批次间响应取消，并降低大请求长时间无日志的
+                # 情况。已经提交给百度的当前批次无法撤销。
+                file_operations = self.config.get('file_operations', {})
+                batch_size = int(
+                    file_operations.get(
+                        'transfer_batch_size', file_operations.get('batch_size', 50)
+                    )
+                )
+                batch_size = max(1, min(batch_size, 100))
+                logger.info(f"按目录分组进行转存，共 {len(grouped_transfers)} 个目录组")
+                for dir_path, fs_ids in grouped_transfers.items():
+                    self._raise_if_cancelled(cancel_event)
+                    dir_path = dir_path.replace('\\', '/')
+                    if progress_callback:
+                        progress_callback('info', f'转存到目录 {dir_path} ({len(fs_ids)} 个文件)')
+
+                    for start in range(0, len(fs_ids), batch_size):
+                        self._raise_if_cancelled(cancel_event)
+                        batch_ids = fs_ids[start:start + batch_size]
+                        batch_number = start // batch_size + 1
+                        batch_total = (len(fs_ids) + batch_size - 1) // batch_size
+                        logger.info(
+                            f"开始转存批次 {batch_number}/{batch_total}: "
+                            f"{len(batch_ids)} 个文件 -> {dir_path}"
+                        )
+
+                        if not (
+                            temp_client and uk is not None and
+                            share_id is not None and bdstoken is not None
+                        ):
+                            return {'success': False, 'error': '转存失败: 客户端或参数无效'}
+
+                        try:
+                            self._transfer_shared_paths_with_retry(
+                                remotedir=dir_path,
+                                fs_ids=batch_ids,
+                                uk=int(uk),
+                                share_id=int(share_id),
+                                bdstoken=str(bdstoken),
+                                shared_url=share_url,
+                                client=temp_client,
+                            )
+                            self._raise_if_cancelled(cancel_event)
+                        except Exception as exc:
+                            if cancel_event.is_set():
+                                raise
+                            if "error_code: -65" not in str(exc):
+                                error_msg = _format_transfer_error(str(exc))
+                                logger.error(f"转存操作失败: {dir_path} - {error_msg}")
+                                if progress_callback:
+                                    progress_callback('error', f'转存失败: {dir_path} - {error_msg}')
+                                return {'success': False, 'error': f'转存失败: {dir_path} - {error_msg}'}
+
+                            logger.warning(f"触发频率限制，等待10秒后重试: {dir_path}")
+                            if progress_callback:
+                                progress_callback('warning', '触发频率限制，等待10秒后重试...')
+                            self._wait_or_timeout(cancel_event, 10)
+                            try:
+                                self._transfer_shared_paths_with_retry(
+                                    remotedir=dir_path,
+                                    fs_ids=batch_ids,
+                                    uk=int(uk),
+                                    share_id=int(share_id),
+                                    bdstoken=str(bdstoken),
+                                    shared_url=share_url,
+                                    client=temp_client,
+                                )
+                                self._raise_if_cancelled(cancel_event)
+                            except Exception as retry_exc:
+                                if cancel_event.is_set():
+                                    raise
+                                error_msg = _format_transfer_error(str(retry_exc))
+                                logger.error(f"重试转存失败: {dir_path} - {error_msg}")
+                                if progress_callback:
+                                    progress_callback('error', f'转存失败: {dir_path} - {error_msg}')
+                                return {'success': False, 'error': f'转存失败: {dir_path} - {error_msg}'}
+
+                        success_count += len(batch_ids)
+                        current_file += len(batch_ids)
+                        logger.success(
+                            f"转存批次完成: {len(batch_ids)} 个文件，"
+                            f"总进度 {current_file}/{total_files}"
+                        )
+                        if progress_callback:
+                            progress_callback(
+                                'info', f'已提交转存 {current_file}/{total_files} 个文件'
+                            )
+                        if current_file < total_files:
+                            self._wait_or_timeout(cancel_event, 1)
+                
+                # 重命名属于第4步的内部阶段
+                logger.info("=== 【步骤4/4】处理转存后的重命名 ===")
+                renamed_files = []
+                rename_errors = []
+                failed_transfer_rename = []  # 收集转存后重命名失败的文件
+                
+                for fs_id, dir_path, clean_path, final_path, need_rename in transfer_list:
+                    self._raise_if_cancelled(cancel_event)
+                    if need_rename:
+                        retry_count = 0
+                        max_retries = 1
+                        delay_seconds = self.config.get('file_operations', {}).get('rename_delay_seconds', 0.5)
+                        
+                        while retry_count <= max_retries:
+                            try:
+                                # 构建转存后的完整路径（原始文件名）
+                                original_full_path = posixpath.join(dir_path, os.path.basename(clean_path))
+                                # 构建重命名后的完整路径
+                                final_full_path = posixpath.join(dir_path, os.path.basename(final_path))
+                                
+                                if retry_count == 0:
+                                    logger.info(f"重命名文件: {original_full_path} -> {final_full_path}")
+                                    if progress_callback:
+                                        progress_callback('info', f'重命名文件: {os.path.basename(clean_path)} -> {os.path.basename(final_path)}')
+                                else:
+                                    logger.info(f"重试重命名文件: {original_full_path} -> {final_full_path} (第{retry_count}次重试)")
+                                    if progress_callback:
+                                        progress_callback('info', f'重试重命名文件: {os.path.basename(clean_path)} -> {os.path.basename(final_path)}')
+                                
+                                # 使用baidupcs-py的rename方法（需要完整路径）
+                                temp_client.rename(original_full_path, final_full_path)
+
+                                logger.success(f"重命名成功: {clean_path} -> {final_path}")
+                                renamed_files.append(final_path)
+                                
+                                # 添加延迟避免API频率限制
+                                if delay_seconds > 0:
+                                    logger.debug(f"延迟 {delay_seconds} 秒以避免API频率限制")
+                                    self._wait_or_timeout(cancel_event, delay_seconds)
+                                
+                                break  # 成功后跳出重试循环
+                                
+                            except Exception as e:
+                                retry_count += 1
+                                if retry_count <= max_retries:
+                                    # 重试前延长延迟时间
+                                    retry_delay = delay_seconds * 2
+                                    logger.warning(f"重命名失败，将在 {retry_delay} 秒后重试: {str(e)}")
+                                    if progress_callback:
+                                        progress_callback('warning', f'重命名失败，准备重试: {str(e)}')
+                                    self._wait_or_timeout(cancel_event, retry_delay)
+                                else:
+                                    # 第一轮重试都失败，加入批量重试列表
+                                    logger.warning(f"重命名失败，将在最后批量重试: {clean_path} -> {final_path}, 错误: {str(e)}")
+                                    failed_transfer_rename.append((dir_path, clean_path, final_path, str(e)))
+                                    if progress_callback:
+                                        progress_callback('warning', f'重命名失败，将稍后重试: {str(e)}')
+                                    # 重命名失败时暂时使用原文件名
+                                    renamed_files.append(clean_path)
+                    else:
+                        renamed_files.append(final_path)
+                
+                # 记录转存的文件列表（使用最终文件名）+ 仅重命名的文件
+                transferred_files = renamed_files + rename_only_success
+                
+                # 批量重试失败的重命名操作
+                all_failed_files = failed_rename_only + failed_transfer_rename
+                if all_failed_files:
+                    logger.info(f"=== 【批量重试】开始批量重试 {len(all_failed_files)} 个重命名失败的文件 ===")
+                    if progress_callback:
+                        progress_callback('info', f'开始批量重试 {len(all_failed_files)} 个重命名失败的文件')
+                    
+                    batch_retry_success = []
+                    batch_retry_failed = []
+                    delay_seconds = self.config.get('file_operations', {}).get('rename_delay_seconds', 0.5)
+                    
+                    for dir_path, clean_path, final_path, original_error in all_failed_files:
+                        self._raise_if_cancelled(cancel_event)
+                        try:
+                            original_full_path = posixpath.join(dir_path, os.path.basename(clean_path))
+                            final_full_path = posixpath.join(dir_path, os.path.basename(final_path))
+                            
+                            logger.info(f"批量重试重命名: {original_full_path} -> {final_full_path}")
+                            if progress_callback:
+                                progress_callback('info', f'批量重试: {os.path.basename(clean_path)} -> {os.path.basename(final_path)}')
+
+                            temp_client.rename(original_full_path, final_full_path)
+
+                            logger.success(f"批量重试成功: {clean_path} -> {final_path}")
+                            batch_retry_success.append((clean_path, final_path))
+                            
+                            # 更新相应的文件列表
+                            if clean_path in renamed_files:
+                                # 如果原来是原文件名，现在改为最终文件名
+                                idx = renamed_files.index(clean_path)
+                                renamed_files[idx] = final_path
+                            else:
+                                # 如果是rename_only的失败，添加到成功列表
+                                if (dir_path, clean_path, final_path, original_error) in failed_rename_only:
+                                    rename_only_success.append(final_path)
+                            
+                            # 添加延迟避免API频率限制
+                            if delay_seconds > 0:
+                                logger.debug(f"批量重试延迟 {delay_seconds} 秒")
+                                self._wait_or_timeout(cancel_event, delay_seconds)
+                                
+                        except Exception as e:
+                            logger.error(f"批量重试最终失败: {clean_path} -> {final_path}, 错误: {str(e)}")
+                            batch_retry_failed.append((clean_path, final_path, str(e)))
+                            rename_errors.append(f"批量重试最终失败: {clean_path} -> {final_path}, 错误: {str(e)}")
+                            if progress_callback:
+                                progress_callback('error', f'批量重试失败: {str(e)}')
+                    
+                    # 批量重试结果汇总
+                    if batch_retry_success:
+                        logger.success(f"批量重试成功 {len(batch_retry_success)} 个文件")
+                        if progress_callback:
+                            progress_callback('success', f'批量重试成功 {len(batch_retry_success)} 个文件')
+                    
+                    if batch_retry_failed:
+                        logger.error(f"批量重试仍失败 {len(batch_retry_failed)} 个文件")
+                        if progress_callback:
+                            progress_callback('error', f'批量重试仍失败 {len(batch_retry_failed)} 个文件')
+                    
+                    # 更新transferred_files
+                    transferred_files = renamed_files + rename_only_success
+                
+                # 记录重命名结果
+                if rename_errors:
+                    logger.warning(f"部分文件重命名失败，共 {len(rename_errors)} 个错误")
+                elif any(need_rename for _, _, _, _, need_rename in transfer_list):
+                    logger.success("所有需要重命名的文件都已成功重命名")
+                
+                # 转存结果汇总
+                logger.info(f"=== 转存操作完成，结果汇总 ===")
+                logger.info(f"总文件数: {total_files}")
+                logger.info(f"成功转存: {success_count}")
+                
+                # 根据转存结果返回不同状态
+                if success_count == total_files:  # 全部成功
+                    logger.success(f"转存全部成功，共 {success_count}/{total_files} 个文件")
+                    if progress_callback:
+                        progress_callback('success', f'转存完成，成功转存 {success_count}/{total_files} 个文件')
+                    return {
+                        'success': True,
+                        'message': f'成功转存 {success_count}/{total_files} 个文件',
+                        'transferred_files': transferred_files
+                    }
+                elif success_count > 0:  # 部分成功
+                    logger.warning(f"转存部分成功，共 {success_count}/{total_files} 个文件")
+                    if progress_callback:
+                        progress_callback('warning', f'部分转存成功，成功转存 {success_count}/{total_files} 个文件')
+                    return {
+                        'success': True,
+                        'message': f'部分转存成功，成功转存 {success_count}/{total_files} 个文件',
+                        'transferred_files': transferred_files[:success_count]
+                    }
+                else:  # 全部失败
+                    if progress_callback:
+                        progress_callback('error', '转存失败，没有文件成功转存')
+                    return {
+                        'success': False,
+                        'error': '转存失败，没有文件成功转存'
+                    }
+                
+            except TaskCancelledError:
+                return {'success': False, 'cancelled': True, 'error': '任务已取消'}
+            except Exception as e:
+                error_msg = str(e)
+                if timeout_event.is_set():
+                    return {'success': False, 'timed_out': True, 'error': '任务执行超时'}
+                if cancel_event.is_set():
+                    return {'success': False, 'cancelled': True, 'error': '任务已取消'}
+                # 使用新的错误解析函数
+                parsed_error = self._parse_share_error(error_msg)
+                if "error_code: 115" in error_msg:
+                    return {'success': False, 'error': parsed_error}
+                else:
+                    return {'success': False, 'error': parsed_error}
+            
+        except TaskCancelledError:
+            return {'success': False, 'cancelled': True, 'error': '任务已取消'}
+        except Exception as e:
+            logger.error(f"转存分享文件失败: {str(e)}")
+            if timeout_event.is_set():
+                return {'success': False, 'timed_out': True, 'error': '任务执行超时'}
+            if cancel_event.is_set():
+                return {'success': False, 'cancelled': True, 'error': '任务已取消'}
+            parsed_error = self._parse_share_error(str(e))
+            return {'success': False, 'error': parsed_error}
+        finally:
+            timeout_timer.cancel()
+
+    def get_share_folder_name(self, share_url, pwd=None):
+        """获取分享链接的主文件夹名称"""
+        try:
+            logger.info(f"正在获取分享链接信息: {share_url}")
+            
+            # 访问分享链接
+            if pwd:
+                logger.info(f"使用密码访问分享链接")
+            self._access_shared_with_retry(share_url, pwd)
+
+            # 获取分享文件列表
+            shared_paths = self._shared_paths_with_retry(shared_url=share_url)
+            if not shared_paths:
+                return {'success': False, 'error': '获取分享文件列表失败'}
+            
+            # 获取主文件夹名称
+            if len(shared_paths) == 1 and shared_paths[0].is_dir:
+                # 如果只有一个文件夹，使用该文件夹名称
+                folder_name = os.path.basename(shared_paths[0].path)
+                logger.success(f"获取到文件夹名称: {folder_name}")
+                return {'success': True, 'folder_name': folder_name}
+            else:
+                # 如果有多个文件或不是文件夹，使用分享链接的默认名称或第一个项目的名称
+                if shared_paths:
+                    first_item = shared_paths[0]
+                    if first_item.is_dir:
+                        folder_name = os.path.basename(first_item.path)
+                    else:
+                        # 如果第一个是文件，尝试获取文件名（去掉扩展名）
+                        folder_name = os.path.splitext(os.path.basename(first_item.path))[0]
+                    logger.success(f"获取到名称: {folder_name}")
+                    return {'success': True, 'folder_name': folder_name}
+                else:
+                    return {'success': False, 'error': '分享内容为空'}
+                    
+        except Exception as e:
+            logger.error(f"获取分享信息失败: {str(e)}")
+            return {'success': False, 'error': str(e)}
+
+    def _wait_for_rate_limit(self):
+        """等待请求限制"""
+        current_time = time.time()
+        if current_time - self.last_request_time < self.min_request_time:
+            wait_time = self.min_request_time - (current_time - self.last_request_time)
+            time.sleep(wait_time)
+        self.last_request_time = time.time()
+
+    @api_retry(max_retries=1, delay_range=(2, 3))
+    def _transfer_shared_paths_with_retry(self, remotedir, fs_ids, uk, share_id, bdstoken, shared_url, client=None):
+        """带重试功能的转存方法"""
+        if client is None:
+            client = self.client
+        return client.transfer_shared_paths(
+            remotedir=remotedir,
+            fs_ids=fs_ids,
+            uk=uk,
+            share_id=share_id,
+            bdstoken=bdstoken,
+            shared_url=shared_url
+        )
+
+    @api_retry(max_retries=1, delay_range=(2, 3))
+    def _access_shared_with_retry(self, share_url, pwd=None, client=None):
+        """带重试功能的访问分享链接方法"""
+        if client is None:
+            client = self.client
+        return client.access_shared(share_url, pwd)
+
+    @api_retry(max_retries=1, delay_range=(2, 3))
+    def _shared_paths_with_retry(self, shared_url, client=None):
+        """带重试功能的获取分享文件列表方法"""
+        if client is None:
+            client = self.client
+        return client.shared_paths(shared_url=shared_url)
+
+    @api_retry(max_retries=1, delay_range=(2, 3))
+    def _list_shared_paths_with_retry(self, path, uk, share_id, bdstoken, page=1, size=100, client=None):
+        """带重试功能的获取分享目录内容方法"""
+        if client is None:
+            client = self.client
+        return client.list_shared_paths(path, uk, share_id, bdstoken, page=page, size=size)
+
+    def list_shared_files(self, share_url, pwd=None):
+        """获取分享链接中的文件列表"""
+        try:
+            logger.info(f"开始获取分享链接 {share_url} 的文件列表")
+            if pwd:
+                logger.info("使用密码访问分享链接")
+                
+            logger.debug("开始访问分享链接...")
+            self._access_shared_with_retry(share_url, pwd)
+            logger.debug("分享链接访问成功")
+
+            logger.debug("开始获取文件列表...")
+            # 获取根目录文件列表
+            files = self._shared_paths_with_retry(shared_url=share_url)
+            
+            # 用于存储所有文件
+            all_files = []
+            
+            def get_folder_contents():
+                """递归获取文件夹内容"""
+                for file in files:
+                    if hasattr(file, 'is_dir') and file.is_dir:
+                        logger.debug(f"进入文件夹: {file.path}")
+                        try:
+                            # 递归获取子目录内容
+                            sub_files = self._list_shared_paths_with_retry(
+                                file.path,
+                                file.uk,
+                                file.share_id,
+                                file.bdstoken,
+                                page=1,
+                                size=100
+                            )
+                            all_files.extend(sub_files)
+                        except Exception as e:
+                            logger.error(f"获取文件夹 {file.path} 内容失败: {str(e)}")
+                    else:
+                        all_files.append(file)
+                        
+            # 执行递归获取
+            get_folder_contents()
+            logger.info(f"共找到 {len(all_files)} 个文件")
+            return all_files
+
+        except Exception as e:
+            logger.error(f"获取分享文件列表失败: {str(e)}")
+            logger.error(f"异常类型: {type(e)}")
+            logger.error("异常详情:", exc_info=True)
+            raise
+
+    @staticmethod
+    def _shared_attr(item, name, default=None):
+        if isinstance(item, dict):
+            return item.get(name, default)
+        return getattr(item, name, default)
+
+    def browse_share_tree(self, share_url, pwd=None, max_nodes=5000):
+        """Return a canonical, recursively expandable share tree."""
+        if not self.client:
+            raise RuntimeError('百度网盘客户端未初始化')
+
+        self._access_shared_with_retry(share_url, pwd, client=self.client)
+        roots = self._shared_paths_with_retry(shared_url=share_url, client=self.client)
+        if not roots:
+            return []
+
+        metadata = roots[0]
+        uk = self._shared_attr(metadata, 'uk')
+        share_id = self._shared_attr(metadata, 'share_id')
+        bdstoken = self._shared_attr(metadata, 'bdstoken')
+        node_count = 0
+
+        def to_node(item, depth=0):
+            nonlocal node_count
+            if depth > 50:
+                raise ValueError('分享目录层级超过50层')
+            node_count += 1
+            if node_count > max_nodes:
+                raise ValueError(f'分享内容超过浏览上限 {max_nodes} 项')
+
+            raw_path = self._shared_attr(item, 'path', '')
+            relative_path = self._share_relative_path(raw_path)
+            is_dir = bool(
+                self._shared_attr(item, 'is_dir', False) or
+                self._shared_attr(item, 'isdir', 0) == 1
+            )
+            node = {
+                'path': relative_path,
+                'name': posixpath.basename(relative_path),
+                'kind': 'dir' if is_dir else 'file',
+                'size': int(self._shared_attr(item, 'size', 0) or 0),
+                'children': [],
+            }
+            if is_dir:
+                page = 1
+                while True:
+                    result = self._list_shared_paths_with_retry(
+                        raw_path, uk, share_id, bdstoken,
+                        page=page, size=100, client=self.client,
+                    )
+                    children = result if isinstance(result, list) else result.get('list', [])
+                    for child in children:
+                        node['children'].append(to_node(child, depth + 1))
+                    if len(children) < 100:
+                        break
+                    page += 1
+            return node
+
+        return [to_node(item) for item in roots]
+
+    def browse_pan_directories(self, path='/'):
+        """List real Baidu Pan child directories for the directory picker."""
+        if not self.client:
+            raise RuntimeError('百度网盘客户端未初始化')
+        path = self._normalize_path(path)
+        directories = []
+        for item in self._list_dir_entries_with_fallback(path, client=self.client):
+            if not self._is_list_entry_dir(item):
+                continue
+            child_path = self._normalize_path(self._get_list_entry_path(item))
+            directories.append({
+                'path': child_path,
+                'name': posixpath.basename(child_path) or '/',
+                'kind': 'dir',
+            })
+        directories.sort(key=lambda item: item['name'].lower())
+        return directories
+
+    def update_task_status(self, task_uid, status, message=None, error=None,
+                           transferred_files=None, progress=None, run_id=None):
+        """更新任务状态（状态机版本）
+
+        Uses task_uid as the ONLY lookup key.  No fallback to URL or order.
+
+        Status transitions:
+          - 'running': can always be set.
+          - Terminal states ('success', 'skipped', 'partial', 'failed',
+            'timed_out', 'cancelled'): persist until the next run starts.
+          - 'idle': resets message and error.
+
+        Status is NEVER inferred from message content.  Terminal states
+        are NEVER auto-reset to idle.
+        """
+        try:
+            tasks = self.config['baidu']['tasks']
+            for task in tasks:
+                if task.get('task_uid') != task_uid:
+                    continue
+
+                # Status mapping for backward compat
+                mapped_status = status
+                if mapped_status == 'normal':
+                    mapped_status = 'idle'
+                elif mapped_status == 'error':
+                    mapped_status = 'failed'
+
+                if mapped_status not in VALID_STATUSES:
+                    logger.warning(f'Unknown status "{mapped_status}", ignoring')
+                    return False
+
+                self.run_store.update(
+                    task_uid,
+                    mapped_status,
+                    message=message,
+                    error=error,
+                    transferred_files=transferred_files,
+                    progress=progress,
+                    run_id=run_id,
+                )
+                logger.info(f"已更新任务状态: {task_uid} -> {mapped_status} ({message})")
+                return True
+            return False
+        except Exception as e:
+            logger.error(f"更新任务状态失败: {str(e)}")
+            return False
+
+    def is_valid(self):
+        """检查存储是否可用"""
+        try:
+            # 检查配置是否存在
+            if not self.config or 'baidu' not in self.config:
+                return False
+                
+            # 检查是否有当前用户
+            current_user = self.config['baidu'].get('current_user')
+            if not current_user:
+                return False
+                
+            # 检查用户信息
+            try:
+                user_info = self.get_user_info()
+                return bool(user_info)
+            except:
+                return False
+                
+        except Exception as e:
+            logger.error(f"检查存储状态失败: {str(e)}")
+            return False
+            
+    def list_local_files(self, dir_path, client=None):
+        """获取本地目录中的所有文件列表
+        Args:
+            dir_path: 目录路径
+            client: 客户端实例，默认为None则使用self.client
+        """
+        try:
+            if client is None:
+                client = self.client
+
+            dir_path = self._normalize_path(dir_path)
+            logger.debug(f"开始获取本地目录 {dir_path} 的文件列表")
+            files = []
+
+            def _list_dir_with_fallback(path, allow_missing=False):
+                """优先使用 PCS list，失败时回退到 pan API。"""
+                try:
+                    return self._list_dir_entries_with_fallback(path, client=client)
+                except Exception as list_error:
+                    if self._is_missing_path_error(list_error):
+                        if allow_missing:
+                            return None
+                        raise
+
+                    if allow_missing and not self._confirm_dir_exists(path, client=client, check_error=list_error):
+                        return None
+
+                    raise
+
+            # 检查目录是否存在，并在可确认存在时继续执行后续扫描
+            try:
+                root_content = _list_dir_with_fallback(dir_path, allow_missing=True)
+                if root_content is None:
+                    logger.info(f"本地目录 {dir_path} 不存在，将在转存时创建")
+                    return []
+            except Exception as e:
+                logger.error(f"检查目录 {dir_path} 时出错: {str(e)}")
+                return []
+
+            def _list_dir(path, prefetched_content=None):
+                try:
+                    content = prefetched_content if prefetched_content is not None else _list_dir_with_fallback(path)
+
+                    for item in content:
+                        item_path = self._get_list_entry_path(item)
+                        if not item_path:
+                            continue
+
+                        if self._is_list_entry_file(item):
+                            # 只保留文件名进行对比
+                            file_name = os.path.basename(item_path)
+                            files.append(file_name)
+                            logger.debug(f"记录本地文件: {file_name}")
+                        elif self._is_list_entry_dir(item):
+                            _list_dir(item_path)
+
+                except Exception as e:
+                    logger.error(f"列出目录 {path} 失败: {str(e)}")
+                    raise
+
+            _list_dir(dir_path, prefetched_content=root_content)
+
+            # 有序展示文件列表
+            if files:
+                display_files = files[:20] if len(files) > 20 else files
+                logger.info(f"本地目录 {dir_path} 扫描完成，找到 {len(files)} 个文件: {display_files}")
+                if len(files) > 20:
+                    logger.debug(f"... 还有 {len(files) - 20} 个文件未在日志中显示 ...")
+            else:
+                logger.info(f"本地目录 {dir_path} 扫描完成，未找到任何文件")
+
+            return files
+
+        except Exception as e:
+            logger.error(f"获取本地文件列表失败: {str(e)}")
+            return []
+            
+    def _extract_file_info(self, file_dict):
+        """从文件字典中提取文件信息
+        Args:
+            file_dict: 文件信息字典
+        Returns:
+            dict: 标准化的文件信息
+        """
+        try:
+            if isinstance(file_dict, dict):
+                # 如果没有 server_filename，从路径中提取
+                server_filename = file_dict.get('server_filename', '')
+                if not server_filename and file_dict.get('path'):
+                    server_filename = file_dict['path'].split('/')[-1]
+                    
+                return {
+                    'server_filename': server_filename,
+                    'fs_id': file_dict.get('fs_id', ''),
+                    'path': file_dict.get('path', ''),
+                    'size': file_dict.get('size', 0),
+                    'isdir': file_dict.get('isdir', 0),
+                    'server_mtime': file_dict.get('server_mtime', 0) or file_dict.get('local_mtime', 0) or 0
+                }
+            return None
+        except Exception as e:
+            logger.error(f"提取文件信息失败: {str(e)}")
+            return None
+
+    def _list_shared_dir_files(self, path, uk, share_id, bdstoken, client=None):
+        """递归获取共享目录下的所有文件
+        Args:
+            path: 目录路径
+            uk: 用户uk
+            share_id: 分享ID
+            bdstoken: token
+            client: 客户端实例，默认为None则使用self.client
+        Returns:
+            list: 文件列表
+        """
+        if client is None:
+            client = self.client
+
+        files = []
+        try:
+            # 分页获取所有文件
+            page = 1
+            page_size = 100
+            all_sub_files = []
+
+            while True:
+                sub_paths = self._list_shared_paths_with_retry(
+                    path.path,
+                    uk,
+                    share_id,
+                    bdstoken,
+                    page=page,
+                    size=page_size,
+                    client=client
+                )
+                
+                if isinstance(sub_paths, list):
+                    sub_files = sub_paths
+                elif isinstance(sub_paths, dict):
+                    sub_files = sub_paths.get('list', [])
+                else:
+                    logger.error(f"子目录内容格式错误: {type(sub_paths)}")
+                    break
+                
+                if not sub_files:
+                    # 没有更多文件了
+                    break
+                
+                all_sub_files.extend(sub_files)
+                
+                # 如果当前页文件数少于页大小，说明已经是最后一页
+                if len(sub_files) < page_size:
+                    break
+                
+                page += 1
+            
+            logger.info(f"目录 {path.path} 共获取到 {len(all_sub_files)} 个文件/子目录")
+            
+            sub_files = all_sub_files
+                
+            for sub_file in sub_files:
+                if hasattr(sub_file, '_asdict'):
+                    sub_file_dict = sub_file._asdict()
+                else:
+                    sub_file_dict = sub_file if isinstance(sub_file, dict) else {}
+                    
+                # 如果是目录，递归获取
+                if sub_file.is_dir:
+                    logger.info(f"递归处理子目录: {sub_file.path}")
+                    sub_dir_files = self._list_shared_dir_files(sub_file, uk, share_id, bdstoken, client=client)
+                    files.extend(sub_dir_files)
+                else:
+                    # 如果是文件，添加到列表
+                    file_info = self._extract_file_info(sub_file_dict)
+                    if file_info:
+                        # 去掉路径中的 sharelink 部分
+                        file_info['path'] = re.sub(r'^/sharelink\d*-\d+/?', '', sub_file.path)
+                        # 去掉开头的斜杠
+                        file_info['path'] = file_info['path'].lstrip('/')
+                        files.append(file_info)
+                        logger.debug(f"记录共享文件: {file_info}")
+                
+        except Exception as e:
+            logger.error(f"获取目录 {path.path} 内容失败: {str(e)}")
+            
+        return files
+
+    def update_user(self, username, cookies):
+        """更新用户信息
+        Args:
+            username: 用户名
+            cookies: 新的cookies字符串
+        Returns:
+            bool: 是否成功
+        """
+        try:
+            if not username:
+                raise ValueError("用户名不能为空")
+            
+            if username not in self.config['baidu']['users']:
+                raise ValueError(f"用户 {username} 不存在")
+            
+            # 验证新cookies是否有效
+            cookies_dict = self._parse_cookies(cookies)
+            if not self._validate_cookies(cookies_dict):
+                raise ValueError("无效的cookies格式")
+            
+            # 验证cookies是否可用
+            try:
+                temp_api = BaiduPCSApi(cookies=cookies_dict)
+                user_info = temp_api.user_info()
+                if not user_info:
+                    raise ValueError("Cookies无效")
+            except Exception as e:
+                raise ValueError(f"验证cookies失败: {str(e)}")
+            
+            # 更新用户信息
+            self.config['baidu']['users'][username].update({
+                'cookies': cookies,
+                'name': username,
+                'user_id': username
+            })
+            
+            self._save_config()
+            
+            # 如果更新的是当前用户,重新初始化客户端
+            if username == self.config['baidu']['current_user']:
+                self._init_client()
+                # 清除用户信息缓存
+                self._clear_user_info_cache()
+            
+            logger.success(f"更新用户成功: {username}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"更新用户失败: {str(e)}")
+            return False
+
+    def get_user(self, username):
+        """获取用户信息
+        Args:
+            username: 用户名
+        Returns:
+            dict: 用户信息,不存在返回None
+        """
+        try:
+            if not username:
+                return None
+            
+            if username not in self.config['baidu']['users']:
+                return None
+            
+            user_info = self.config['baidu']['users'][username]
+            return {
+                'username': username,
+                'name': user_info.get('name', username),
+                'user_id': user_info.get('user_id', username),
+                'cookies': user_info.get('cookies', '')
+            }
+            
+        except Exception as e:
+            logger.error(f"获取用户信息失败: {str(e)}")
+            return None
+
+    def update_task(self, index, task_data):
+        """更新任务信息"""
+        try:
+            tasks = self.config['baidu']['tasks']
+            if not (0 <= index < len(tasks)):
+                raise ValueError("任务索引无效")
+            
+            # 保存旧任务配置用于比较
+            old_task = tasks[index].copy()
+            
+            # 验证和清理数据
+            url = task_data.get('url', '').strip()
+            if not url:
+                raise ValueError("分享链接不能为空")
+            
+            # 移除hash部分
+            url = url.split('#')[0]
+            
+            # 验证URL格式
+            if not re.match(r'^https?://pan\.baidu\.com/s/[a-zA-Z0-9_-]+(\?pwd=[a-zA-Z0-9]+)?$', url):
+                raise ValueError("无效的百度网盘分享链接格式")
+            
+            # 更新任务信息
+            tasks[index].update({
+                'name': task_data.get('name', '').strip() or old_task.get('name', ''),
+                'url': url,
+                'save_dir': task_data.get('save_dir', '').strip() or old_task.get('save_dir', ''),
+                'pwd': task_data.get('pwd') if task_data.get('pwd') is not None else old_task.get('pwd'),
+                'status': 'pending',  # 重置任务状态
+                'last_update': int(time.time())  # 添加更新时间戳
+            })
+            
+            # 处理分类字段
+            if 'category' in task_data:
+                category = task_data['category'].strip()
+                if category:  # 如果有新分类
+                    tasks[index]['category'] = category
+                else:  # 如果分类为空，删除分类字段
+                    tasks[index].pop('category', None)
+            
+            # 处理cron字段
+            new_cron = task_data.get('cron')
+            if new_cron is not None:
+                if isinstance(new_cron, str) and new_cron.strip():
+                    tasks[index]['cron'] = new_cron.strip()
+                else:
+                    # 如果新cron为空或无效,删除cron字段
+                    tasks[index].pop('cron', None)
+            
+            # 保存配置并更新调度器
+            self._save_config()
+            
+            # 更新调度器
+            from scheduler import TaskScheduler
+            if hasattr(TaskScheduler, 'instance') and TaskScheduler.instance:
+                TaskScheduler.instance.update_task_schedule(tasks[index], tasks[index].get('cron'))
+                logger.info(f"已更新任务调度: {tasks[index].get('task_uid', url)}")
+            
+            logger.success(f"更新任务成功: {tasks[index]}")
+            return True, True  # 第二个True表示调度器已更新
+            
+        except Exception as e:
+            logger.error(f"更新任务失败: {str(e)}")
+            return False, False
+
+    def get_task_categories(self):
+        """获取所有任务分类
+        Returns:
+            list: 分类列表
+        """
+        try:
+            tasks = self.config['baidu'].get('tasks', [])
+            # 收集所有非空的分类
+            categories = {task.get('category') for task in tasks if task.get('category') and task.get('category').strip()}
+            # 返回排序后的分类列表，过滤掉空值
+            return sorted([cat for cat in categories if cat])
+        except Exception as e:
+            logger.error(f"获取任务分类失败: {str(e)}")
+            return []
+
+    def get_tasks_by_category(self, category=None):
+        """获取指定分类的任务
+        Args:
+            category: 分类名称，None表示获取未分类任务
+        Returns:
+            list: 任务列表
+        """
+        try:
+            tasks = self.config['baidu'].get('tasks', [])
+            if category is None:
+                # 返回未分类的任务
+                return [task for task in tasks if 'category' not in task]
+            else:
+                # 返回指定分类的任务
+                return [task for task in tasks if task.get('category') == category]
+        except Exception as e:
+            logger.error(f"获取分类任务失败: {str(e)}")
+            return []
+
+    def remove_tasks(self, orders):
+        """批量删除转存任务
+        Args:
+            orders: 要删除的任务顺序列表
+        Returns:
+            int: 成功删除的任务数量
+        """
+        try:
+            if not orders:
+                return 0
+            
+            tasks = self.config['baidu']['tasks']
+            original_count = len(tasks)
+            
+            # 使用列表推导式过滤掉要删除的任务
+            self.config['baidu']['tasks'] = [
+                task for task in tasks 
+                if task.get('order') not in orders
+            ]
+            
+            # 计算实际删除的任务数
+            deleted_count = original_count - len(self.config['baidu']['tasks'])
+            
+            if deleted_count > 0:
+                # 保存配置并更新调度器
+                self._save_config(update_scheduler=True)
+                # 重新整理剩余任务的顺序
+                self._update_task_orders()
+                logger.success(f"批量删除任务成功: 删除了{deleted_count}个任务")
+            
+            return deleted_count
+            
+        except Exception as e:
+            logger.error(f"批量删除任务失败: {str(e)}")
+            raise
+
+    def update_task_status_by_order(self, order, status, message=None, error=None,
+                                    transferred_files=None, progress=None, run_id=None):
+        """基于order更新任务状态（legacy compat）
+        Args:
+            order: 任务顺序号
+            status: 任务状态
+            message: 状态消息
+            error: 错误信息（如果有）
+            transferred_files: 成功转存的文件列表
+        """
+        try:
+            tasks = self.config['baidu']['tasks']
+            for task in tasks:
+                if task.get('order') == order:
+                    task_uid = task.get('task_uid')
+                    if task_uid:
+                        return self.update_task_status(
+                            task_uid, status, message, error, transferred_files,
+                            progress, run_id
+                        )
+
+                    # 无 task_uid 时的回退（旧数据 — 无状态机推理）
+                    mapped_status = status
+                    if mapped_status == 'normal':
+                        mapped_status = 'idle'
+                    elif mapped_status == 'error':
+                        mapped_status = 'failed'
+
+                    if mapped_status in VALID_STATUSES:
+                        task['status'] = mapped_status
+                    else:
+                        task['status'] = 'failed'
+
+                    if message is not None:
+                        task['message'] = message
+                    if error is not None:
+                        task['error'] = error
+                    if transferred_files is not None:
+                        task['transferred_files'] = transferred_files
+
+                    task['last_execute_time'] = int(time.time())
+                    task['last_run'] = int(time.time())
+
+                    # ── 终端状态自动重置 ──────────────────────────────
+                    if task['status'] in ('success', 'skipped', 'partial'):
+                        task['status'] = 'idle'
+
+                    self._save_config()
+                    logger.info(f"已更新任务状态: order={order} -> {task['status']} ({message})")
+                    return True
+            return False
+        except Exception as e:
+            logger.error(f"更新任务状态失败: {str(e)}")
+            return False
+
+    def remove_task_by_order(self, order):
+        """基于order删除转存任务
+        Args:
+            order: 任务顺序号
+        Returns:
+            bool: 是否删除成功
+        """
+        try:
+            tasks = self.config['baidu']['tasks']
+            for i, task in enumerate(tasks):
+                if task.get('order') == order:
+                    tasks.pop(i)
+                    # 确保更新调度器
+                    self._save_config(update_scheduler=True)
+                    # 重新整理剩余任务的顺序
+                    self._update_task_orders()
+                    logger.success(f"删除任务成功: order={order}")
+                    return True
+            logger.warning(f"未找到任务: order={order}")
+            return False
+        except Exception as e:
+            logger.error(f"删除任务失败: {str(e)}")
+            return False
+
+    def update_task_by_order(self, order, task_data):
+        """基于order更新任务信息
+        Args:
+            order: 任务顺序号
+            task_data: 新的任务数据
+        Returns:
+            bool: 是否更新成功
+        """
+        try:
+            tasks = self.config['baidu']['tasks']
+            task_index = None
+            for i, task in enumerate(tasks):
+                if task.get('order') == order:
+                    task_index = i
+                    break
+                    
+            if task_index is None:
+                raise ValueError(f"未找到任务: order={order}")
+            
+            # 保存旧任务配置用于比较
+            old_task = tasks[task_index].copy()
+            
+            # 验证和清理数据
+            url = task_data.get('url', '').strip()
+            if not url:
+                raise ValueError("分享链接不能为空")
+            
+            # 移除hash部分
+            url = url.split('#')[0]
+            
+            # 验证URL格式
+            if not re.match(r'^https?://pan\.baidu\.com/s/[a-zA-Z0-9_-]+(\?pwd=[a-zA-Z0-9]+)?$', url):
+                raise ValueError("无效的百度网盘分享链接格式")
+            
+            # 更新任务信息
+            tasks[task_index].update({
+                'name': task_data.get('name', '').strip() or old_task.get('name', ''),
+                'url': url,
+                'save_dir': task_data.get('save_dir', '').strip() or old_task.get('save_dir', ''),
+                'pwd': task_data.get('pwd') if task_data.get('pwd') is not None else old_task.get('pwd'),
+                'status': task_data.get('status', old_task.get('status', 'normal')),  # 保持原有状态
+                'message': task_data.get('message', old_task.get('message', '')),  # 保持原有消息
+                'last_update': int(time.time())  # 添加更新时间戳
+            })
+            
+            # 处理分类字段
+            if 'category' in task_data:
+                category = task_data['category'].strip()
+                if category:  # 如果有新分类
+                    tasks[task_index]['category'] = category
+                else:  # 如果分类为空，删除分类字段
+                    tasks[task_index].pop('category', None)
+            
+            # 处理cron字段
+            new_cron = task_data.get('cron')
+            if new_cron is not None:
+                if isinstance(new_cron, str) and new_cron.strip():
+                    tasks[task_index]['cron'] = new_cron.strip()
+                else:
+                    # 如果新cron为空或无效,删除cron字段
+                    tasks[task_index].pop('cron', None)
+            
+            # 处理正则表达式字段
+            if 'regex_pattern' in task_data:
+                regex_pattern = task_data['regex_pattern']
+                if regex_pattern and regex_pattern.strip():
+                    tasks[task_index]['regex_pattern'] = regex_pattern.strip()
+                    # 处理替换表达式，可以为空
+                    regex_replace = task_data.get('regex_replace', '')
+                    tasks[task_index]['regex_replace'] = regex_replace.strip() if regex_replace else ''
+                else:
+                    # 如果过滤表达式为空，删除相关字段
+                    tasks[task_index].pop('regex_pattern', None)
+                    tasks[task_index].pop('regex_replace', None)
+            
+            # 保存配置并更新调度器
+            self._save_config()
+            
+            # 更新调度器
+            from scheduler import TaskScheduler
+            if hasattr(TaskScheduler, 'instance') and TaskScheduler.instance:
+                TaskScheduler.instance.update_task_schedule(tasks[task_index], tasks[task_index].get('cron'))
+                logger.info(f"已更新任务调度: {tasks[task_index].get('task_uid', url)}")
+            
+            logger.success(f"更新任务成功: {tasks[task_index]}")
+            return True
+            
+        except Exception as e:
+            logger.error(f"更新任务失败: {str(e)}")
+            return False
+
+    def update_task_by_uid(self, task_uid, task_data):
+        """Validate and update a task using its stable UID only."""
+        try:
+            tasks = self.config['baidu']['tasks']
+            task_index = next(
+                (i for i, task in enumerate(tasks) if task.get('task_uid') == task_uid),
+                None,
+            )
+            if task_index is None:
+                return False
+
+            candidate = copy.deepcopy(tasks[task_index])
+            allowed = {
+                'name', 'url', 'pwd', 'save_dir', 'save_name', 'save_mode',
+                'selection_mode', 'selected_items', 'schedule_mode',
+                'schedule_rules', 'schedule_kind', 'raw_cron', 'category',
+                'regex_pattern', 'regex_replace', 'timeout_seconds',
+                'min_file_date', 'min_file_size', 'auto_update_date',
+            }
+            for key in allowed:
+                if key in task_data:
+                    candidate[key] = copy.deepcopy(task_data[key])
+
+            candidate['url'] = str(candidate.get('url', '')).split('#')[0].strip()
+            candidate['save_dir'] = str(candidate.get('save_dir', '')).strip()
+            candidate['save_name'] = str(candidate.get('save_name', '')).strip()
+            candidate['name'] = str(candidate.get('name', '')).strip() or candidate['url']
+            candidate['category'] = str(candidate.get('category', '')).strip()
+            candidate['last_update'] = int(time.time())
+
+            errors = validate_task(candidate)
+            if errors:
+                raise ValueError('; '.join(errors))
+
+            tasks[task_index] = candidate
+            self._save_config()
+            logger.success(f"更新任务成功: task_uid={task_uid}")
+            return True
+
+        except Exception as e:
+            logger.error(f"更新任务失败: {str(e)}")
+            return False
+
+    def share_file(self, remote_path, password=None, period_days=None):
+        """分享远程文件或目录
+        
+        Args:
+            remote_path: 要分享的远程路径
+            password: 分享密码，4个字符，可选
+            period_days: 有效期，单位为天，可选
+            
+        Returns:
+            dict: 包含分享结果的字典
+        """
+        try:
+            if not remote_path.startswith('/'):
+                remote_path = '/' + remote_path
+                
+            # 验证密码长度
+            if password and len(password) != 4:
+                return {'success': False, 'error': '密码必须是4个字符'}
+            
+            # 先检查目录是否存在，如果不存在则创建
+            try:
+                logger.info(f"检查目录是否存在: {remote_path}")
+                self._list_dir_entries_with_fallback(remote_path, client=self.client)
+                logger.info(f"目录已存在: {remote_path}")
+            except Exception as e:
+                if self._confirm_dir_exists(remote_path, client=self.client, check_error=e):
+                    logger.info(f"目录已存在（异常后确认）: {remote_path}")
+                else:
+                    logger.info(f"目录不存在，尝试创建: {remote_path}")
+                    if not self._ensure_dir_tree_exists(remote_path):
+                        error_msg = f"无法创建目录: {remote_path}"
+                        logger.error(error_msg)
+                        return {'success': False, 'error': error_msg}
+                    logger.success(f"成功创建目录: {remote_path}")
+            
+            # 调用API分享文件
+            # BaiduPCSApi.share方法要求password参数，如果为None则传空字符串
+            # period参数为0表示永久有效
+            logger.info(f"开始分享文件: {remote_path}")
+            link = self.client.share(
+                remote_path, 
+                password=password or "", 
+                period=period_days or 0
+            )
+            
+            # 构建返回结果
+            share_info = {
+                'url': link.url,
+                'password': link.password,
+                'create_time': int(time.time()),
+                'period_days': period_days,
+                'remote_path': remote_path
+            }
+            
+            logger.success(f"分享文件成功: {remote_path} -> {link.url}")
+            return {
+                'success': True,
+                'share_info': share_info
+            }
+                
+        except Exception as e:
+            logger.error(f"分享文件失败: {str(e)}")
+            return {'success': False, 'error': str(e)}
+
+    def update_task_share_info(self, task_order, share_info):
+        """更新任务的分享信息
+        
+        Args:
+            task_order: 任务的order
+            share_info: 分享信息字典
+        """
+        try:
+            tasks = self.list_tasks()
+            for task in tasks:
+                if task.get('order') == task_order:
+                    task['share_info'] = share_info
+                    self._save_config()
+                    return True
+            return False
+        except Exception as e:
+            logger.error(f"更新任务分享信息失败: {str(e)}")
+            return False
