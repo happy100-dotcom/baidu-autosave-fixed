@@ -1,0 +1,114 @@
+baidu-autosave V3 修复与服务器升级说明
+版本：前端 1.1.6
+
+一、本次硬性必须修复的内容（已完成）
+
+1.【硬性必须】真正的任务取消
+新增 POST /api/task/cancel 后端接口。
+取消按钮不再显示“功能暂未实现”或虚假的“任务已取消”。
+任务按最多50个文件一个批次提交；点击取消后，当前已经提交给百度的批次会完成，后续批次停止。
+百度已经接收的文件无法撤回，取消不会删除已经转存成功的文件。
+
+2.【硬性必须】超时与用户取消分开
+threading.Timer 到期时标记 timed_out，用户点击取消时标记 cancelled，不再把两者混为一谈。
+为 baidupcs-py 没有设置 timeout 的 HTTP 请求增加10秒连接超时、30秒读取超时，防止一个接口永久阻塞。
+
+3.【硬性必须】禁止重复执行同一个任务
+手动执行、定时执行、批量执行共用线程安全的活动任务登记表。
+同一个 task_uid 已经运行时，第二次执行会被拒绝，不会产生两个并发转存线程。
+
+4.【硬性必须】修复编辑任务字段为空
+编辑时先复制完整任务数据，再打开编辑窗口，并用 task_uid 强制创建对应的编辑组件。
+修复“后台任务仍存在、可以执行，但编辑窗口链接和保存路径为空”的问题。
+
+5.【硬性必须】错误码115不得自动删除任务
+分享失效或禁止分享只把任务标记为失败并保留错误信息。
+只有用户明确点击删除按钮时才删除任务。
+
+6.【硬性必须】服务重启后清除虚假运行状态
+启动时发现上次异常退出遗留的 running 状态，会改为 cancelled，并提示“服务重启，原执行任务已停止”。
+
+7.【必须】修复重复目录
+保存路径最后一级与保存名称相同时，不再生成“名称/名称”。
+勾选一个分享文件夹时，该文件夹作为选择边界，不再在目标位置重复创建一次同名根目录。
+
+示例：
+保存路径：/我的资源/动漫/凡人修仙传
+保存名称：凡人修仙传
+现在最终目录仍为：/我的资源/动漫/凡人修仙传
+
+8.【必须】压缩文件夹勾选结果
+前端勾选一个文件夹时只提交该文件夹，不再同时提交其全部子文件和子目录作为重复选择项。
+
+9.【必须】依赖修复
+requests 更新至 2.32.5，chardet 固定为 5.2.0，消除启动时 RequestsDependencyWarning。
+前端 npm audit --omit=dev 结果为0项生产依赖漏洞。
+
+二、已执行的验证
+
+1. Python 单元测试：16项全部通过。
+2. Python compileall 全量语法检查：通过。
+3. Vue TypeScript 类型检查：通过。
+4. Vite 生产构建：通过。
+5. Node 18.20.8 环境执行 npm ci 和 npm run build：通过。
+6. git diff --check：通过。
+7. npm audit --omit=dev：0项漏洞。
+
+说明：剩余的3项 npm audit 告警属于Vite开发/构建工具链，需要破坏性升级到Vite 8才能消除；Docker最终运行镜像只复制构建后的静态文件，不包含Node、Vite和node_modules，因此不进入生产运行环境。
+
+三、服务器更新前硬性备份
+
+进入项目目录：
+cd /home/Abc123/baidu-autosave-fixed-v2
+
+备份当前配置：
+cp -a config "config.before-v3-$(date +%Y%m%d-%H%M%S)"
+
+保留当前V2镜像用于回滚：
+docker tag baidu-autosave-fixed:local baidu-autosave-fixed:v2-backup
+
+硬性禁止执行：
+docker-compose down -v
+rm -rf config
+删除 baidu-autosave-old-20260806
+
+四、把V3代码更新到服务器后重新构建
+
+如果V3文件已经上传到同一个GitHub仓库：
+cd /home/Abc123/baidu-autosave-fixed-v2
+git pull origin main
+
+检查配置：
+docker-compose config >/dev/null && echo "配置检查通过"
+
+因为Python依赖发生变化，本次必须无缓存构建：
+docker-compose build --no-cache
+
+看到 Successfully built 和 Successfully tagged 后再更新容器：
+docker-compose up -d
+
+检查：
+docker ps --filter name=baidu-autosave --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+docker logs --tail 150 baidu-autosave
+curl -sS -o /dev/null -w "HTTP状态码: %{http_code}\n" http://127.0.0.1:5000/
+
+五、回滚V2
+
+如果V3启动失败：
+cd /home/Abc123/baidu-autosave-fixed-v2
+docker-compose down
+docker tag baidu-autosave-fixed:v2-backup baidu-autosave-fixed:local
+docker-compose up -d --no-build --force-recreate
+
+不要加 -v。配置目录是独立备份，回滚镜像不会删除任务。
+
+六、V3验收顺序
+
+1. 打开一个现有任务的编辑窗口，确认链接、保存路径和任务名称都能显示。
+2. 新建测试任务，只勾选一个小文件，确认只转存该文件。
+3. 新建文件夹测试任务，确认目录名称不重复。
+4. 执行包含100个以上文件的测试任务，在第一个批次后点击“取消执行”。
+5. 确认页面显示“取消请求已发送”，最终状态为“已取消”，且没有继续提交后续批次。
+6. 使用失效分享链接测试，确认任务显示失败但不会从任务列表消失。
+
+注意：取消是“停止后续操作”，不是暂停后以后继续。百度网盘接口不提供可靠的暂停/恢复事务；当前已经提交给百度的批次可能完成，程序不会删除这些已转存文件。

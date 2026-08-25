@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+node_modules/
+dist/
+log/
+.env
+.DS_Store
+.venv/
+config/config.json
+config/backups/
+.git-backup/
